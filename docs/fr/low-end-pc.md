@@ -23,6 +23,7 @@ si le titre tient.
 | Mode disque pour DirectStorage : démarrage dans l'ordre du disque (C-SCAN) sur 1 024 lectures en attente par file, au plus 2 lectures de fichier à la fois, décompression zlib/BCPack sur tous les workers ; `VICTORY_DSTORAGE_HDD=1` ou détection Windows de la pénalité de recherche | `third_party/victory/crates/victory-hle/src/modules/dstorage.rs` | 7 tests unitaires ; modèle Python sur le disque 5 400 tr/min de cette machine : 10,1 → 20,2 Mo/s en lectures aléatoires de 48 à 512 Kio (mesuré) |
 | Pools de workers 3/2/2 + 1 worker de pipelines sous 8 processeurs logiques (au lieu de 8/6/4 + 3) | `crates/anyxboxx/src/run/settings.rs` | tests unitaires ; pas mesuré dans le jeu |
 | `anyxboxx run --console series-s` transmis à `victory run` | `crates/anyxboxx/src/run/` | test unitaire |
+| `rdpru` remplacé par `rdtsc; nop` à sa première faute (`VICTORY_PATCH_RDPRU=0` pour émuler à chaque fois) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test qui exécute le code patché |
 | Décodeur des instructions console réécrit d'après les encodages Intel et AMD (copie GPL-2.0 de XCL retirée) ; corrige une boucle `clzero` reconnue sur un `cmp` sans rax, et les boucles derrière un préfixe de segment | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 tests unitaires ; mêmes réponses que l'ancien décodeur sur 3 millions d'entrées générées, hors ces deux corrections |
 
 ## Réglages à essayer le premier jour (Windows d'abord)
@@ -52,8 +53,9 @@ anyxboxx run --game-dir <votre paquet> --console series-s `
 ## À mesurer d'abord (build diagnostics)
 
 1. Exceptions des instructions propres à la console : la ligne `a console CPU instruction this CPU lacks` et les
-   comptes par site. `rdpid`, `rdpru`, `clzero` seul et `extrq`/`insertq` SSE4a sont émulés à chaque passage
-   aujourd'hui ; `clwb`, `monitorx`/`mwaitx` et les boucles `clzero` sont patchés après la première faute.
+   comptes par site. `rdpid`, `clzero` seul et `extrq`/`insertq` SSE4a sont émulés à chaque passage
+   aujourd'hui ; `clwb`, `monitorx`/`mwaitx`, `rdpru` (cette branche) et les boucles `clzero` sont patchés après la
+   première faute.
 2. Les lignes de débogage `dstorage: last 5.0 s` : `mb_per_s`, `reading_workers`, `waiting`, avec et sans
    `VICTORY_DSTORAGE_HDD=1`.
 3. Le processeur par thread (`VICTORY_PROFILE=<de>,<à>,<ms>,<fichier>`) : les threads du titre contre les nôtres.
@@ -61,12 +63,14 @@ anyxboxx run --game-dir <votre paquet> --console series-s `
 
 ## Ensuite, dans l'ordre
 
-1. Patcher les instructions console restantes à leur première faute (`rdpru` → `rdtsc; nop` ; formes immédiates
-   SSE4a par un stub), une fois que l'étape 1 ci-dessus dit qu'elles sont chaudes.
+1. Patcher les instructions console restantes à leur première faute (formes immédiates SSE4a par un stub,
+   `rdpid`), une fois que l'étape 1 ci-dessus dit qu'elles sont chaudes.
 2. Réécrire `emulate` dans `victory-loader/src/console_insn.rs` : ses étapes viennent de `eh.rs` de XCL,
    GPL-2.0 seulement, qu'un programme GPL-3.0-or-later ne peut pas inclure (règle 10 d'AGENTS.md). Le décodeur
    qu'il utilisait (`console_insn_decode.rs`, le `insn.rs` de XCL) est remplacé sur cette branche par
    `console_decode.rs`, écrit d'après les encodages publics et comparé à lui sur 3 millions d'entrées générées.
+   `emulate` devrait être réécrit par quelqu'un qui ne l'a pas lu (l'auteur de cette branche l'a lu), ou
+   relicencié par l'auteur de XCL.
 3. Mesh shaders sur Pascal : traduire les programmes mesh du titre en compute qui écrit des tampons de sommets et
    de primitives, dessinés par un vertex shader de passage (la voie n exporte le sommet n et la primitive n, la
    disposition est donc directe).

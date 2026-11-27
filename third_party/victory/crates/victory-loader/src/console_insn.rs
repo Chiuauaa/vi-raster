@@ -67,6 +67,20 @@ fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
     }
 }
 
+/// Whether `rdpru` (3 bytes, no prefix) is replaced the first time it faults by `rdtsc; nop`, so
+/// that it never faults again. The emulation answers MPERF and APERF with one counter, so their
+/// ratio (the only thing a title can read from them) stays 1, as it does with the time-stamp
+/// counter; only the counting rate changes (the TSC's, as MPERF's on a Zen 2, instead of the
+/// performance counter's). A busy title reads it every frame per thread: each pass was a trip
+/// into Windows and back. On by default; `VICTORY_PATCH_RDPRU=0` emulates each time.
+fn patches_rdpru() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_RDPRU").is_none_or(|v| v != "0"))
+}
+
+/// What replaces the 3 bytes of `rdpru`: `rdtsc` (`0f 31`, edx:eax, no flags) and `nop`.
+const RDPRU_PATCH: [u8; 3] = [0x0f, 0x31, 0x90];
+
 /// Whether a `clzero` loop ([`ConsoleOnly::ClzeroLoop`]) is replaced the first time it faults
 /// by a jump to the same loop with plain stores ([`clzero_stub`]). Run cpu-5 (the dorm): 25,000
 /// exceptions a second, 2,100 a frame, at five such loops of one function of the title, for
@@ -481,6 +495,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             ctx.EFlags = ctx.EFlags & !crate::crash::CMP_FLAGS | crate::crash::cmp_flags(ctx.Rax, end as u64);
         }
         ConsoleOnly::Rdpru => {
+            if len == 3
+                && patches_rdpru()
+                // SAFETY: the title's code, where the instruction just faulted; the replacement
+                // reads a counter into edx:eax and touches nothing else, as the emulation.
+                && unsafe { patch(rip, [code[0], code[1], code[2]], RDPRU_PATCH) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             let mut v = 0i64;
             // SAFETY: a valid out pointer.
             unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut v) };
@@ -586,6 +609,41 @@ mod tests {
                 assert!(!patch(at + 46, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]), "crosses its sixteen bytes");
             }
             assert_eq!(std::slice::from_raw_parts(page.add(46), 3), [0x0f, 0x01, 0xfa]);
+            let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(page.cast(), &mut m, size_of_val(&m));
+            assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// `rdpru; ret` in a page of its own: replaced by `rdtsc; nop` at its first fault, then it
+    /// runs without one and fills edx:eax; the page keeps its protection.
+    #[test]
+    fn rdpru_faults_once_then_reads_the_time_stamp_counter() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect, VirtualQuery,
+        };
+        assert_eq!(decode::decode(&RDPRU_PATCH), None, "the replacement is not console-only");
+        // SAFETY: memory of our own, read, written and run within its page.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            // `xor ecx, ecx; rdpru; shl rdx, 32; or rax, rdx; ret`: the counter as a u64.
+            let code = [0x31, 0xc9, 0x0f, 0x01, 0xfd, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3];
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old), 0);
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = page as u64 + 2;
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+            assert_eq!(context.Rip, page as u64 + 5);
+            if patches_rdpru() {
+                assert_eq!(std::slice::from_raw_parts(page.add(2), 3), RDPRU_PATCH);
+                let read: extern "system" fn() -> u64 = std::mem::transmute(page);
+                let (a, b) = (read(), read());
+                assert!(a != 0 && b >= a, "{a} {b}");
+            }
             let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             VirtualQuery(page.cast(), &mut m, size_of_val(&m));
             assert_eq!(m.Protect, PAGE_EXECUTE_READ);
