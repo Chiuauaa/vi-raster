@@ -790,6 +790,26 @@ pub struct Fallback<'a> {
     pub srv_param: u32,
     pub groups: u32,
     pub layout: &'a super::MeshLayout,
+    /// Group counts of indirect records: when any, the compute pass is an
+    /// indirect dispatch of the largest and the draw one indirect draw per
+    /// record (`groups` unused), as the GPU crate's indirect path runs it.
+    pub records: Vec<u32>,
+}
+
+/// A one-argument command signature of `kind` (`D3D12_INDIRECT_ARGUMENT_TYPE`).
+#[cfg(test)]
+fn signature(dev: &ID3D12Device, kind: D3D12_INDIRECT_ARGUMENT_TYPE, stride: u32) -> Result<ID3D12CommandSignature, String> {
+    let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: kind, ..Default::default() };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: stride,
+        NumArgumentDescs: 1,
+        pArgumentDescs: &arg,
+        NodeMask: 0,
+    };
+    let mut sig: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of one argument; no root arguments.
+    unsafe { dev.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig) }.map_err(err)?;
+    sig.ok_or_else(|| "no command signature".into())
 }
 
 /// The root parameter [`Host::root_signature_for`] gives the root view of
@@ -1032,9 +1052,37 @@ impl Host {
                 Some(vb)
             };
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(sampler_heap.clone())]);
+            // An indirect fallback's plan: the dispatch record, then a
+            // draw record per record.
+            let plan = match fallback.filter(|f| !f.records.is_empty()) {
+                Some(f) => {
+                    let largest = f.records.iter().copied().max().unwrap_or(0);
+                    let mut words = vec![largest, 1, 1, 0];
+                    for &g in &f.records {
+                        words.extend([g * f.layout.vertices_per_group(), 1, 0, 0]);
+                    }
+                    let buffer = make(
+                        D3D12_HEAP_TYPE_UPLOAD,
+                        &buf_desc((words.len() * 4) as u64),
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                    )?;
+                    let mut p = std::ptr::null_mut();
+                    buffer.Map(0, None, Some(&mut p)).map_err(err)?;
+                    std::ptr::copy_nonoverlapping(words.as_ptr(), p.cast::<u32>(), words.len());
+                    buffer.Unmap(0, None);
+                    Some((
+                        buffer,
+                        signature(dev, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?,
+                        signature(dev, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?,
+                    ))
+                }
+                None => None,
+            };
             let mesh_out = match fallback {
                 Some(f) => {
-                    let bytes = u64::from(f.groups) * u64::from(f.layout.group_bytes());
+                    let groups = f.records.iter().copied().max().unwrap_or(f.groups);
+                    let bytes = u64::from(groups) * u64::from(f.layout.group_bytes());
                     let mut desc = buf_desc(bytes.max(16));
                     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                     let out = make(
@@ -1057,7 +1105,10 @@ impl Host {
                         }
                     }
                     list.SetComputeRootUnorderedAccessView(f.out_param, out.GetGPUVirtualAddress());
-                    list.Dispatch(f.groups, 1, 1);
+                    match &plan {
+                        Some((buffer, dispatch, _)) => list.ExecuteIndirect(dispatch, 1, buffer, 0, None, 0),
+                        None => list.Dispatch(f.groups, 1, 1),
+                    }
                     list.ResourceBarrier(&[
                         D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1127,7 +1178,9 @@ impl Host {
                     }]),
                 );
             }
-            if let Some(f) = fallback {
+            if let (Some(f), Some((buffer, _, draw))) = (fallback, &plan) {
+                list.ExecuteIndirect(draw, f.records.len() as u32, buffer, 16, None, 0);
+            } else if let Some(f) = fallback {
                 list.DrawInstanced(f.groups * f.layout.vertices_per_group(), 1, 0, 0);
             } else if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;

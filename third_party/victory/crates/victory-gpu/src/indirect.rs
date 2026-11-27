@@ -41,6 +41,7 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
+pub(crate) mod mesh_plan;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
@@ -305,6 +306,15 @@ fn rest() -> u32 {
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let c = compile(device, source, "argument clamp")?;
+    #[cfg(feature = "diagnostics")]
+    crate::host::name(&c.pso, || crate::replay::play::CLAMP.into());
+    Ok(c)
+}
+
+/// A compute pass of ours compiled from `source` (HLSL with its root
+/// signature inside, entry `main`); `what` names it in the log.
+fn compile(device: &ID3D12Device, source: &str, what: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -332,7 +342,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
+            tracing::warn!("{what}: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
     }
@@ -350,8 +360,6 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             },
             ..Default::default()
         })?;
-        #[cfg(feature = "diagnostics")]
-        crate::host::name(&pso, || crate::replay::play::CLAMP.into());
         Ok(Clamp { root, pso })
     }
 }
@@ -2955,6 +2963,96 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig).unwrap();
         }
         sig.unwrap()
+    }
+
+    /// The mesh fallback's plan (`mesh_plan`) made from mesh records the
+    /// clamp bounded, with a count, on the software adapter and the card:
+    /// the words [`mesh_plan::expected`] works out, and its dispatch record
+    /// runs the largest group count once.
+    #[test]
+    fn mesh_plans_from_clamped_records_on_warp_and_the_card() {
+        const CS: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer seen : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 group : SV_GroupID) {
+    uint was;
+    seen.InterlockedAdd(0, 1, was);
+    seen.InterlockedMax(4, group.x + 1, was);
+}
+"#;
+        const STRIDE: u32 = 16;
+        const CAP: u32 = 1000;
+        const VPG: u32 = 96;
+        // (Past the cap, within the clamp's 65,535: the clamp leaves a
+        // record asking for more empty.)
+        let records: [[u32; 3]; 5] = [[3, 1, 1], [700, 1, 1], [60_000, 1, 1], [9, 0, 1], [40, 1, 1]];
+        let mut ran = 0;
+        for software in [true, false] {
+            let Some(mut gpu) = WarpHarness::on(software) else {
+                continue;
+            };
+            let pass = compile(&gpu.device, mesh_plan::SOURCE, "mesh plan").expect("the mesh plan must compile");
+            let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
+            let sig = gpu.signature(2, mesh_plan::DISPATCH_STRIDE);
+            for count in [None, Some(3u32), Some(99)] {
+                let n = records.len() as u32;
+                let spec = mesh_plan::Spec { stride: STRIDE, records: n, cap: CAP, vertices_per_group: VPG };
+                let bytes = spec.bytes().unwrap();
+                let (src, src_ptr, _) = gpu.shared_buffer(u64::from(STRIDE * n));
+                let (counter, count_ptr, count_gpu) = gpu.shared_buffer(16);
+                let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+                let dst = gpu.default_uav(64 << 10);
+                let plan = gpu.default_uav(bytes);
+                let seen = gpu.default_uav(16);
+                let (back, back_ptr, _) = gpu.shared_buffer(bytes + 16);
+                // SAFETY: mapped buffers nothing reads yet; an open list and
+                // live buffers in the states named.
+                unsafe {
+                    std::ptr::write_bytes(budget_ptr, 0, 256);
+                    std::ptr::write_bytes(src_ptr, 0xee, (STRIDE * n) as usize);
+                    for (k, r) in records.iter().enumerate() {
+                        for (w, &word) in r.iter().enumerate() {
+                            src_ptr.cast::<u32>().add(k * 4 + w).write_volatile(word);
+                        }
+                    }
+                    count_ptr.cast::<u32>().write_volatile(count.unwrap_or(0));
+                    let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
+                    let counted = count.map(|_| (&counter, 0));
+                    assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), counted, (10, STRIDE, n), false));
+                    mesh_plan::record_on(
+                        &gpu.list,
+                        &pass,
+                        (&dst, dst.GetGPUVirtualAddress()),
+                        count.map(|_| count_gpu),
+                        (&plan, plan.GetGPUVirtualAddress()),
+                        spec,
+                    );
+                    gpu.list.SetComputeRootSignature(&worker.root);
+                    gpu.list.SetPipelineState(&worker.pso);
+                    gpu.list.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress());
+                    gpu.list.ExecuteIndirect(&sig, 1, &plan, 0, None, 0);
+                    gpu.list.ResourceBarrier(&[
+                        uav_barrier(),
+                        transition(&seen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&plan, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    ]);
+                    gpu.list.CopyBufferRegion(&back, 0, &plan, 0, bytes);
+                    gpu.list.CopyBufferRegion(&back, bytes, &seen, 0, 8);
+                }
+                gpu.submit_and_wait();
+                // SAFETY: the list has run; mapped words.
+                let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
+                let words: Vec<u32> = (0..bytes as usize / 4).map(word).collect();
+                let want = mesh_plan::expected(&records, count, CAP, VPG);
+                assert_eq!(words, want, "software {software}, count {count:?}");
+                let largest = want[0];
+                assert_eq!([word(bytes as usize / 4), word(bytes as usize / 4 + 1)], [largest, largest], "groups run, count {count:?}");
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no adapter");
     }
 
     /// An AMD card runs every group of an indirect dispatch of more than

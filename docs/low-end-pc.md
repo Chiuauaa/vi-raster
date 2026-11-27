@@ -43,7 +43,15 @@ anyxboxx run --game-dir <your package> --console series-s `
   853x480).
 - `VICTORY_PORT_CONSTANTS=1`: the title's 185 MB constants heap opened in place (no 17 MB/frame upload, no
   ~6,000 constant fills a frame on the CPU). Off by default upstream: check the log and the picture.
-- Mesh-shader draws (foliage among them) are dropped on Pascal: the frame still runs (counted as `DROPPED`).
+- Mesh-shader draws (foliage among them) go through the mesh fallback on Pascal (`VICTORY_MESH_FALLBACK`, on by
+  default where the host has no mesh shaders; `0` drops them as before, counted as `DROPPED`). Each mesh program
+  also runs as a compute shader writing its vertices and primitives to a per-list buffer, drawn by a pass-through
+  vertex shader with the title's pixel shader and state. Indirect mesh executions read their group counts on the
+  GPU: a small pass turns the clamped records into one indirect dispatch (the largest count) and one indirect
+  draw per record. The buffer is capped by `VICTORY_MESH_FALLBACK_MB` (64 MiB by default, per command list):
+  groups of a dispatch past what fits are cut, and an indirect execution always takes a buffer of the cap.
+  Tested on the GTX 1070 with test programs only, not yet in the game. `DispatchMeshX` with indirect arguments
+  stays dropped, as on mesh-capable cards.
 
 ## What to measure first (diagnostics build)
 
@@ -64,6 +72,6 @@ anyxboxx run --game-dir <your package> --console series-s `
    (`console_insn_decode.rs`, XCL's `insn.rs`) is replaced on this branch by `console_decode.rs`, written from
    the public encodings and compared with it on 3 million generated inputs. `emulate` should be rewritten by
    someone who has not read it (this branch's author has), or relicensed by XCL's author.
-3. Mesh shaders on Pascal: translate the title's mesh programs to compute writing vertex and primitive buffers,
-   drawn by a pass-through vertex shader (lane n exports vertex n and primitive n, so the layout is direct).
+3. Mesh shaders on Pascal: the fallback above is in place; measure it in the game (draw counts, frame time,
+   the cap's cuts in the log) and compare its picture with a mesh-capable card's.
 4. RAM: cap the shader/pipeline caches and the layer's card buffers for 16 GB.

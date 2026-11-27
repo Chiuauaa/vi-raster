@@ -69,6 +69,10 @@ pub(crate) struct Shader {
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// A mesh shader's compute form for hosts without mesh shaders
+    /// ([`host::mesh_fallback`]), made on first use.
+    #[cfg(windows)]
+    mesh_fallback: OnceLock<Option<victory_shader::emit::MeshFallback>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -123,6 +127,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                mesh_fallback: OnceLock::new(),
             })
         })
         .clone()
@@ -195,6 +201,28 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// The mesh program's compute form and output layout
+    /// (`victory_shader::emit::translate_mesh_compute`), made on first use;
+    /// `None` (logged once per shader) if it does not translate.
+    pub(crate) fn mesh_fallback(&self) -> Option<&victory_shader::emit::MeshFallback> {
+        self.mesh_fallback
+            .get_or_init(|| {
+                crate::descriptor::host::probe_view_limit();
+                let _span = crate::timeline::span("pipeline: translate a mesh fallback");
+                match victory_shader::emit::translate_mesh_compute(&self.container) {
+                    Ok(f) => {
+                        tracing::info!(hash = %self.hash, group_bytes = f.layout.group_bytes(), "mesh fallback translated");
+                        Some(f)
+                    }
+                    Err(e) => {
+                        tracing::warn!(hash = %self.hash, error = %e, "mesh fallback does not translate; its draws are dropped");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -765,6 +793,8 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod mesh_fallback;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]

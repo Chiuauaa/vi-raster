@@ -81,6 +81,17 @@ fn the_mesh_form_stays_a_mesh_shader() {
 
 /// Draws `f` with the pixel shader `ps` through the fallback on `host`.
 fn fallback_draw(host: &Host, f: &MeshFallback, ps: &HostShader, groups: u32) -> Result<Vec<[f32; 4]>, String> {
+    fallback_draw_records(host, f, ps, groups, Vec::new())
+}
+
+/// [`fallback_draw`], indirect when `records` (group counts) has any.
+fn fallback_draw_records(
+    host: &Host,
+    f: &MeshFallback,
+    ps: &HostShader,
+    groups: u32,
+    records: Vec<u32>,
+) -> Result<Vec<[f32; 4]>, String> {
     let vs = mesh_fallback_vs(&f.layout, Some(&ps.dxil)).map_err(|e| e.to_string())?;
     let cs_root = host.root_signature_for(&[(&f.cs, D3D12_SHADER_VISIBILITY_ALL)])?;
     let cs_pso = host.compute_pipeline_with(&cs_root, &f.cs.dxil)?;
@@ -97,6 +108,7 @@ fn fallback_draw(host: &Host, f: &MeshFallback, ps: &HostShader, groups: u32) ->
         srv_param: root_view_param(&[&vs, ps], SLOT_MESH_OUT, 1).ok_or("no output view")?,
         groups,
         layout: &f.layout,
+        records,
     };
     host.draw_mesh_fallback(
         &root,
@@ -346,4 +358,44 @@ fn fallback_outputs_reach_the_pixel_shader() {
             .collect();
         assert!(bad.is_empty(), "{label}: {} of 256 texels, first {:?}", bad.len(), bad[0]);
     }
+}
+
+/// The indirect form of the fallback, as the GPU crate's indirect mesh path
+/// records it: an indirect dispatch of the largest record's group count,
+/// then one indirect draw per record. Records of no groups draw nothing;
+/// the triangle covers the target once any record has a group, culled or
+/// not as the direct draws.
+#[test]
+fn indirect_fallback_draws_each_record() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let ps = constant_ps();
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for (prim, records, lit_all) in [
+            (TRIANGLE, vec![0, 3, 1], true),
+            (TRIANGLE | EDGE_FLAGS, vec![2], true),
+            (TRIANGLE, vec![0, 0], false),
+            (TRIANGLE | EDGE_FLAGS | CULL, vec![1, 2], false),
+        ] {
+            let f = triangle_fallback(prim, 4.0);
+            let texels = fallback_draw_records(&host, &f, &ps, 0, records.clone())
+                .unwrap_or_else(|e| panic!("{label}, {prim:#x}: {e}"));
+            let lit = texels.iter().filter(|t| t[3] != 0.0).count();
+            if lit_all {
+                assert!(
+                    texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
+                    "{label}, {prim:#x}, records {records:?}: {lit} of 256 texels lit"
+                );
+            } else {
+                assert_eq!(lit, 0, "{label}, {prim:#x}, records {records:?}: texels lit");
+            }
+        }
+        eprintln!("{label}: indirect fallback drew");
+        ran += 1;
+    }
+    assert!(ran > 0 || Host::new(false).is_err(), "no device ran");
 }

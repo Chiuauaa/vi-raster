@@ -1316,6 +1316,15 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Device-local output buffer of the mesh fallback's compute passes
+    /// (`crate::pipeline::mesh_fallback`), grown to the largest recorded on
+    /// the list. Each pass takes it from the common state and leaves it
+    /// there.
+    mesh_out: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Device-local buffer of the mesh fallback's indirect arguments
+    /// (`crate::indirect::mesh_plan`), grown as `mesh_out`, in the common
+    /// state between executions.
+    mesh_plan: Mutex<Option<(ID3D12Resource, u64)>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -4439,6 +4448,8 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                mesh_out: Mutex::default(),
+                mesh_plan: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -7558,6 +7569,20 @@ impl HostList {
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// The mesh fallback's output buffer, at least `size` bytes: the list's
+    /// own, or a larger one made now (the smaller one is kept until the list
+    /// is reset: earlier passes of this recording use it). In the common
+    /// state between passes.
+    pub(crate) fn mesh_out(&self, size: u64) -> Option<ID3D12Resource> {
+        grown(&self.mesh_out, size, |buffer| self.keep(buffer), "mesh fallback output")
+    }
+
+    /// The buffer of the mesh fallback's indirect arguments, at least `size`
+    /// bytes, as [`HostList::mesh_out`].
+    pub(crate) fn mesh_plan(&self, size: u64) -> Option<ID3D12Resource> {
+        grown(&self.mesh_plan, size, |buffer| self.keep(buffer), "mesh fallback arguments")
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer
@@ -11618,5 +11643,50 @@ mod window_mode_tests {
         assert!(super::is_borderless(" Borderless "));
         assert!(!super::is_borderless("windowed"));
         assert!(!super::is_borderless(""));
+    }
+}
+
+/// A list's scratch buffer in `slot` of at least `size` bytes (64 KiB at
+/// least): the one there, or one made now, twice as large as it or as
+/// large as asked, whichever is more; the one it replaces goes to `keep`
+/// (passes recorded earlier still use it).
+fn grown(
+    slot: &Mutex<Option<(ID3D12Resource, u64)>>,
+    size: u64,
+    keep: impl FnOnce(&ID3D12Resource),
+    what: &str,
+) -> Option<ID3D12Resource> {
+    let needed = size.max(64 << 10);
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((buffer, cap)) = &*slot
+        && *cap >= needed
+    {
+        return Some(buffer.clone());
+    }
+    let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
+    let alloc = grown_size(prev, needed);
+    let buffer = host()?.uav_buffer(alloc)?;
+    name(&buffer, || format!("{what} {alloc:#x}"));
+    let old = slot.replace((buffer.clone(), alloc));
+    drop(slot);
+    if let Some((old, _)) = old {
+        keep(&old);
+    }
+    Some(buffer)
+}
+
+/// Bytes of a scratch buffer replacing one of `prev` bytes that holds
+/// `needed`: doubled, or as needed, in 64 KiB steps.
+fn grown_size(prev: u64, needed: u64) -> u64 {
+    prev.saturating_mul(2).max(needed).next_multiple_of(64 << 10)
+}
+
+#[cfg(test)]
+mod grown_tests {
+    #[test]
+    fn scratch_buffers_double_or_take_what_is_asked() {
+        assert_eq!(super::grown_size(0, 1), 64 << 10);
+        assert_eq!(super::grown_size(64 << 10, 100 << 10), 128 << 10);
+        assert_eq!(super::grown_size(64 << 10, 300 << 10), 320 << 10);
     }
 }
