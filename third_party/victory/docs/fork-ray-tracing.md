@@ -160,8 +160,47 @@ fork's constant.
 | `VICTORY_AMBIENT=constant:<level>` | the same light everywhere |
 | `VICTORY_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.6) |
 | `VICTORY_AMBIENT_AIR=<multiple>` | what the air scatters is bounded by a multiple of the light around (off: the brown veil in the day room stays with it, light-14) |
+| `VICTORY_AMBIENT_AO=<strength>[,<metres>]` | occlusion of the surroundings over the stand-in only (1,1.5; 0: none, the output as before to the bit) |
+| `VICTORY_AMBIENT_SMOOTH=<ms>[,<spread>]` | each cell's own mean over the frames, time constant and spread (150,1.5; 0: none, the output as before to the bit) |
 
 It is off while the builder runs.
+
+### Occlusion and the cells' means
+
+The stand-in is the same everywhere a room's light reaches on screen, so the
+insides of corners, the space under furniture and doorways got as much of it as
+open walls. `VICTORY_AMBIENT_AO` darkens it there, and only it: the title's own
+lamps and sun are not touched (what the resolve left is still bounded by the
+estimate, so by the occluded estimate). It is ground-truth ambient occlusion in
+the way of Jimenez et al. (2016) and Intel's XeGTAO (MIT): from the title's
+depth, at half the image's size (a quarter beyond 2560x1440), each texel finds
+the horizons on both sides of two planes through the view, four depths a side
+within the reach (default 1.5 m; 128 pixels at most on screen), and the
+cosine-weighted share of open sky between them, raised to the strength. The
+planes and steps turn with the texel in 4x4 blocks; a 5x5 blur that leaves out
+texels at another depth evens them out, and each pixel takes the four texels
+around it, those at its own depth first.
+
+The cells came straight from 25 samples each of the light the frame before
+showed, so lamps and glints going in and out of them as the view turned made the
+light flicker; the slow mean (`VICTORY_AMBIENT_SETTLE`) is one value for the
+whole screen, a fifth of the estimate, and did not help. With
+`VICTORY_AMBIENT_SMOOTH` each cell goes `1 - exp(-frame / time constant)` of the
+way to what it shows a frame. Cells are in screen space and no camera matrix
+reaches these passes, so a cell's mean cannot be moved with the view; it is
+instead kept within `spread` times the least and the most of what it and its
+eight neighbours show now (the neighbourhood clamp of temporal anti-aliasing): a
+change that slid in from a neighbour or is larger than the spread is followed
+at once, a cell that only flickers is smoothed.
+
+Measured on a GTX 1070 (vkd3d-proton, Wine, Microsoft's d3dcompiler_47) by the
+GPU tests in `crates/victory-gpu/src/ambient/gpu_tests.rs`, with timestamp
+queries, least of eight runs, on a synthetic corner 6 m away: the occlusion adds
+0.51 ms after the resolve at 1920x1080 and 0.22 ms at 1280x720 (the passes after
+the resolve take 3.4 and 2.3 ms without it); the cells' means add 0.003 ms. On the
+same card a corner's edge gets 0.68 of an open wall's light, 3 m from it 1.0; a
+cell flickering between 1 and 2 swings 0.14 from frame to frame instead of 1.
+Not yet seen in the game.
 
 ## Where to look
 
