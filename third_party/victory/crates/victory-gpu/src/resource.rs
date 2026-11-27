@@ -2395,6 +2395,43 @@ pub(crate) fn census() -> [u64; 10] {
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Tells `crate::memwatch` a host texture of `bytes` was made (`made`) or
+/// let go: a target if the host renders to it, writes it as depth or
+/// writes it unordered, else a texture the title fills.
+#[cfg(windows)]
+fn memwatch_texture(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, bytes: u64, made: bool) {
+    use crate::memwatch::{Kind, Shape, TARGET_FLAGS};
+    if !crate::memwatch::on() {
+        return;
+    }
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let flags = desc.Flags.0 as u32;
+    let target = flags & TARGET_FLAGS != 0;
+    let kind = if target { Kind::Target } else { Kind::Filled };
+    let shape = Shape {
+        width: desc.Width,
+        height: desc.Height,
+        depth: desc.DepthOrArraySize,
+        levels: desc.MipLevels,
+        format: desc.Format.0,
+        samples: desc.SampleDesc.Count,
+        flags,
+    };
+    match (made, target) {
+        (true, true) => {
+            crate::memwatch::made(kind, bytes);
+            crate::memwatch::target_made(shape, bytes);
+        }
+        (true, false) => crate::memwatch::made(kind, bytes),
+        (false, true) => {
+            crate::memwatch::gone(kind, bytes);
+            crate::memwatch::target_gone(shape, bytes);
+        }
+        (false, false) => crate::memwatch::gone(kind, bytes),
+    }
+}
+
 /// The bytes the host allocates for `texture`.
 #[cfg(windows)]
 fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u64 {
@@ -2421,6 +2458,7 @@ impl HostTexture {
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        memwatch_texture(&texture, bytes, true);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -2448,6 +2486,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        memwatch_texture(&texture, 0, true);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -2472,6 +2511,7 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        memwatch_texture(&self.texture, self.bytes, false);
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);

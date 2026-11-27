@@ -315,6 +315,27 @@ Avec ce portage compilé, contre la passe du tas d'abord : `--override VICTORY_S
 - Pas `VICTORY_SHADER_OPT=447` (sans effet ici), ni `VICTORY_ASYNC_SUBMIT=1` avec le `VICTORY_LATE_WAIT=0` du
   profil.
 
+## La mémoire à l'entrée du monde (essai 3, mesuré sur la GTX 1070 / i3-8100)
+
+Avec vkd3d-proton master (`71cae09`, dxil-spirv `b540c8a`) construit à côté de `victory.exe`, aucun thread de
+pipeline n'est mort et la file s'est vidée : le monde s'est dessiné, 1 271 à 2 481 dessins par image. En 30 s la
+mémoire de la carte est passée de 2,3 à 7,3 Go sur 7,4, le pilote s'est rabattu sur la mémoire du PC, la RAM de 9,3 à
+15,0 Go sur 15,5, les images ont pris 3 à 6 s et l'OOM killer du noyau a arrêté `victory.exe` (zram avait encore
+7 Go libres). Cet essai annonçait 3840x2160 au titre (`VICTORY_OUTPUT` absent) : ses cibles de rendu étaient faites
+pour une sortie 4K, pas 720p.
+
+`VICTORY_MEMWATCH=1` (`victory-gpu/src/memwatch.rs`, désactivé par défaut) écrit chaque seconde la mémoire propre et
+partagée de la carte, la mémoire du processus comptée par Linux (`/proc/self/status` lu par le `Z:` de Wine), la
+mémoire disponible du PC et les ressources de l'hôte vivantes par sorte (textures que remplit le titre, cibles,
+copies de tampons du titre) avec combien ont été faites et lâchées dans la seconde ; toutes les 10 s la pente de la
+mémoire de la carte et du processus (fuite ou pic) et les formes de cibles qui tiennent le plus d'octets ; et chaque
+cible à sa création (taille, format, octets, combien de cette forme vivantes et faites).
+
+Prochain essai : `--override VICTORY_MEMWATCH=1 --override VICTORY_OUTPUT=1280x720 --override
+VICTORY_CARD_BUFFERS_MB=512 --override VICTORY_TEXTURE_ROOM_PERCENT=60`. Tout budget doit garder de la place pour
+les ~2 850 exécutions indirectes encore abandonnées par image : elles prendront de la mémoire de carte quand elles
+dessineront.
+
 ## À mesurer d'abord (build diagnostics)
 
 1. Exceptions des instructions propres à la console : la ligne `a console CPU instruction this CPU lacks` et les

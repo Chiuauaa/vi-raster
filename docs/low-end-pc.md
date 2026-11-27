@@ -301,6 +301,25 @@ With this port built, against the heap pass first: `--override VICTORY_SLOT_BIAS
 - Not `VICTORY_SHADER_OPT=447` (a no-op here), nor `VICTORY_ASYNC_SUBMIT=1` with the profile's
   `VICTORY_LATE_WAIT=0`.
 
+## Memory at world entry (run 3, measured on the GTX 1070 / i3-8100)
+
+With vkd3d-proton master (`71cae09`, dxil-spirv `b540c8a`) built next to `victory.exe`, no pipeline thread died and
+the queue drained: the world drew at 1,271 to 2,481 draws a frame. Within 30 s card memory went from 2.3 to
+7.3 GB of 7.4, the driver fell back to system memory, RAM from 9.3 to 15.0 GB of 15.5, frames took 3 to 6 s and
+the kernel's OOM killer ended `victory.exe` (zram still had 7 GB free). That run reported 3840x2160 to the title
+(`VICTORY_OUTPUT` unset): its render targets were made for a 4K output, not 720p.
+
+`VICTORY_MEMWATCH=1` (`victory-gpu/src/memwatch.rs`, off by default) logs, once a second, the card's own and
+shared memory, the process's memory as Linux counts it (`/proc/self/status` read through Wine's `Z:`), the PC's
+available memory, and host resources alive by kind (textures the title fills, targets, host copies of title
+buffers) with how many were made and let go that second; every 10 s the slope of card and process memory (leak or
+peak) and the target shapes holding the most bytes; and every target as it is made (size, format, bytes, how many
+of that shape alive and made).
+
+Next run: `--override VICTORY_MEMWATCH=1 --override VICTORY_OUTPUT=1280x720 --override VICTORY_CARD_BUFFERS_MB=512
+--override VICTORY_TEXTURE_ROOM_PERCENT=60`. Any budget must keep room for the ~2,850 indirect executions a frame
+still dropped: they will add card memory once they draw.
+
 ## What to measure first (diagnostics build)
 
 1. Exceptions from console-only instructions: the log line `a console CPU instruction this CPU lacks` and the
