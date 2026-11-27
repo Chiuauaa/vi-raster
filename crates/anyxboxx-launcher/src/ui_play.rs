@@ -72,7 +72,7 @@ fn folders(app: &mut App, ui: &mut egui::Ui) {
 fn advanced(app: &mut App, ui: &mut egui::Ui) {
     ui.collapsing("Advanced", |ui| {
         ui.label(tokens::muted(
-            "Overrides, one KEY=VALUE per line (VICTORY_ or VKD3D_ names). They win over the profile.",
+            "Overrides, one KEY=VALUE per line (VICTORY_, VKD3D_ or DXVK_ names). They win over the profile.",
         ));
         ui.add(
             egui::TextEdit::multiline(&mut app.settings.overrides)

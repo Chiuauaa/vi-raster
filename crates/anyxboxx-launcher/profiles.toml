@@ -91,6 +91,33 @@ VICTORY_CARD_BUFFERS_MB = "1024"
 VKD3D_CONFIG = "descriptor_heap"
 
 # ---------------------------------------------------------------------------------------------
+# Linux (Proton) + NVIDIA: the linux-amd values sized for an 8 GB card, and DXVK told not to hide the card
+# (by default DXVK reports an NVIDIA GPU as an AMD one: vendor 0x1002, device 0x73df on a GTX 1070, and
+# VIctory picks vendor paths by the adapter it is told about). Kept in sync with anyxboxx::run::LINUX_NVIDIA.
+# Not measured in the game. On a hard disk add VICTORY_DSTORAGE_HDD=1 (Wine does not say whether a disk seeks).
+# ---------------------------------------------------------------------------------------------
+[[profile]]
+id = "linux-nvidia"
+name = "Linux (Proton) + NVIDIA"
+os = "linux"
+gpu = "nvidia"
+status = "unmeasured"
+note = "Proton values of linux-amd for an 8 GB card, DXVK not hiding the NVIDIA card. Not measured in the game."
+
+[profile.env]
+VICTORY_SHADER_LOOP_LIMIT = "256"
+VICTORY_LATE_WAIT = "0"
+VICTORY_WIDE_BACK = "0"
+VICTORY_PIPELINE_WAIT_MS = "50"
+# Texture budget for an 8 GB card.
+VICTORY_TEXTURE_BUDGET_MB = "4096"
+VICTORY_TEXTURE_NO_WAIT = "1"
+VICTORY_CARD_BUFFERS_MIN_MB = "1"
+VICTORY_CARD_BUFFERS_MB = "1024"
+VKD3D_CONFIG = "descriptor_heap"
+DXVK_CONFIG = "dxgi.hideNvidiaGpu = False"
+
+# ---------------------------------------------------------------------------------------------
 # Fallbacks: VIctory's own defaults (empty set), nothing measured with these hosts.
 # ---------------------------------------------------------------------------------------------
 [[profile]]

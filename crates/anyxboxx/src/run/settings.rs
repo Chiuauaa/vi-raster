@@ -133,6 +133,23 @@ pub const LINUX_AMD: &[(&str, &str)] = &[
     ("VKD3D_CONFIG", "descriptor_heap"),
 ];
 
+/// Linux (Proton) + NVIDIA set: [`LINUX_AMD`]'s Proton values, sized for an 8 GB card, plus DXVK's
+/// `dxgi.hideNvidiaGpu = False`: by default DXVK reports an NVIDIA card as an AMD one (measured on a GTX 1070:
+/// vendor 0x1002, device 0x73df), and VIctory picks vendor-specific paths by the adapter it is told about.
+/// Not measured in the game. Kept in sync with `crates/anyxboxx-launcher/profiles.toml` (`linux-nvidia`).
+pub const LINUX_NVIDIA: &[(&str, &str)] = &[
+    ("VICTORY_SHADER_LOOP_LIMIT", "256"),
+    ("VICTORY_LATE_WAIT", "0"),
+    ("VICTORY_WIDE_BACK", "0"),
+    ("VICTORY_PIPELINE_WAIT_MS", "50"),
+    ("VICTORY_TEXTURE_BUDGET_MB", "4096"),
+    ("VICTORY_TEXTURE_NO_WAIT", "1"),
+    ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+    ("VICTORY_CARD_BUFFERS_MB", "1024"),
+    ("VKD3D_CONFIG", "descriptor_heap"),
+    ("DXVK_CONFIG", "dxgi.hideNvidiaGpu = False"),
+];
+
 /// Picture first (`--quality`): applied after the tuned set, before `--override`.
 pub const QUALITY: &[(&str, &str)] = &[
     ("VICTORY_CARD_WINDOWS_MB", "0"),
@@ -177,6 +194,7 @@ pub fn base_with_cpus(args: &RunArgs, logical_cpus: usize) -> Vec<(String, OsStr
                 env.extend(pairs(pool_sizes(logical_cpus).unwrap_or(&[])));
             }
             Profile::LinuxAmd => env.extend(pairs(LINUX_AMD)),
+            Profile::LinuxNvidia => env.extend(pairs(LINUX_NVIDIA)),
             Profile::Defaults => {}
         }
     }

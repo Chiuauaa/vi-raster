@@ -149,7 +149,7 @@ fn validate(raw: RawProfile) -> Result<Profile, ProfileError> {
     let os = parse_selector(&raw.id, "os", &raw.os, host_from_name)?;
     let gpu = parse_selector(&raw.id, "gpu", &raw.gpu, vendor_from_name)?;
     for key in raw.env.keys() {
-        if !(key.starts_with("VICTORY_") || key.starts_with("VKD3D_")) {
+        if !crate::env::is_setting(key) {
             return Err(ProfileError::BadKey(raw.id.clone(), key.clone()));
         }
     }
@@ -225,7 +225,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), profiles.all().len());
-        assert_eq!(profiles.all().len(), 5);
+        assert_eq!(profiles.all().len(), 6);
     }
 
     #[test]
@@ -242,6 +242,24 @@ mod tests {
             ids_selected(Host::WineOrProton, GpuVendor::Amd),
             "linux-amd"
         );
+    }
+
+    #[test]
+    fn linux_nvidia_selects_its_unmeasured_proton_profile() {
+        assert_eq!(ids_selected(Host::WineOrProton, GpuVendor::Nvidia), "linux-nvidia");
+        assert_eq!(embedded().by_id("linux-nvidia").map(|p| p.status), Some(Status::Unmeasured));
+    }
+
+    #[test]
+    fn linux_nvidia_is_exactly_the_cli_linux_nvidia_set() {
+        use anyxboxx::run::LINUX_NVIDIA;
+        let profile = embedded().by_id("linux-nvidia").expect("profile").clone();
+        let mut expected: Vec<(String, String)> =
+            LINUX_NVIDIA.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        let mut actual: Vec<(String, String)> = profile.env.into_iter().collect();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -262,7 +280,6 @@ mod tests {
     #[test]
     fn unknown_gpu_or_host_falls_back_to_the_defaults() {
         assert_eq!(ids_selected(Host::Windows, GpuVendor::Unknown), "other");
-        assert_eq!(ids_selected(Host::WineOrProton, GpuVendor::Nvidia), "other");
         assert_eq!(
             ids_selected(Host::WineOrProton, GpuVendor::Other(0x1414)),
             "other"

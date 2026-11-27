@@ -23,6 +23,7 @@ si le titre tient.
 | Mode disque pour DirectStorage : démarrage dans l'ordre du disque (C-SCAN) sur 1 024 lectures en attente par file, au plus 2 lectures de fichier à la fois, décompression zlib/BCPack sur tous les workers ; `VICTORY_DSTORAGE_HDD=1` ou détection Windows de la pénalité de recherche | `third_party/victory/crates/victory-hle/src/modules/dstorage.rs` | 7 tests unitaires ; modèle Python sur le disque 5 400 tr/min de cette machine : 10,1 → 20,2 Mo/s en lectures aléatoires de 48 à 512 Kio (mesuré) |
 | Pools de workers 3/2/2 + 1 worker de pipelines sous 8 processeurs logiques (au lieu de 8/6/4 + 3) | `crates/anyxboxx/src/run/settings.rs` | tests unitaires ; pas mesuré dans le jeu |
 | `anyxboxx run --console series-s` transmis à `victory run` | `crates/anyxboxx/src/run/` | test unitaire |
+| Profil `linux-nvidia` (CLI `--profile linux-nvidia` et le lanceur) : les valeurs Proton de linux-amd pour une carte de 8 Go et `DXVK_CONFIG=dxgi.hideNvidiaGpu = False` ; profils et surcharges acceptent les noms `DXVK_` | `crates/anyxboxx/src/run/settings.rs`, `crates/anyxboxx-launcher/profiles.toml` | tests unitaires ; pas mesuré dans le jeu |
 | `rdpru` remplacé par `rdtsc; nop` à sa première faute (`VICTORY_PATCH_RDPRU=0` pour émuler à chaque fois) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test qui exécute le code patché |
 | Décodeur des instructions console réécrit d'après les encodages Intel et AMD (copie GPL-2.0 de XCL retirée) ; corrige une boucle `clzero` reconnue sur un `cmp` sans rax, et les boucles derrière un préfixe de segment | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 tests unitaires ; mêmes réponses que l'ancien décodeur sur 3 millions d'entrées générées, hors ces deux corrections |
 
@@ -49,6 +50,18 @@ anyxboxx run --game-dir <votre paquet> --console series-s `
   vérifier le journal et l'image.
 - Les dessins par mesh shader (dont la végétation) sont abandonnés sur Pascal : l'image tourne quand même (comptés
   dans `DROPPED`).
+
+## La GTX 1070 sous vkd3d-proton (mesuré)
+
+vkd3d-proton 3.2 (Proton Experimental), NVIDIA 580.196.7, une sonde à nous : shader model 6.6, resource binding
+tier 3, opérations de vague à 32 voies, atomiques 64 bits sur ressources typées et du tas de descripteurs,
+`OpenExistingHeapFromAddress` (il a ouvert 1 Mio de notre mémoire), DXR tier 1.0 (trop lent sur Pascal) ; pas de
+mesh shaders, pas d'opérations 16 bits natives (le traducteur n'en demande jamais). Par défaut, le `dxgi.dll` de
+DXVK présente la carte comme une AMD (vendor 0x1002, device 0x73df) : le profil `linux-nvidia` l'en empêche.
+
+Les tests de shaders de VIctory sur la carte (`victory-shader` lib, Wine, `--test-threads=1`) : 315 réussis,
+1 échoué : `stub_pipeline_is_created` attend que le runtime refuse un conteneur DXIL au condensé faux, ce que
+vkd3d-proton ne vérifie pas. Les tests mesh sont sautés (pas de mesh shaders).
 
 ## À mesurer d'abord (build diagnostics)
 

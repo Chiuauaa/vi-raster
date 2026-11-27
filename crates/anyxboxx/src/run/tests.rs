@@ -439,3 +439,12 @@ fn the_console_model_reaches_victory_run_only_when_not_the_default() {
     let s = args_of(parse(&["--game-dir", "G", "--console", "series-s"]).console);
     assert_eq!(&s[s.len() - 2..], ["--console", "series-s"], "{s:?}");
 }
+
+#[test]
+fn linux_nvidia_profile_shows_the_card_as_nvidia_and_sets_the_proton_values() {
+    let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-nvidia"]));
+    assert_eq!(env.len(), HEAD.len() + LINUX_NVIDIA.len());
+    assert!(LINUX_NVIDIA.iter().all(|(k, v)| value(&env, k) == Some(OsString::from(v))));
+    assert_eq!(value(&env, "DXVK_CONFIG"), Some(OsString::from("dxgi.hideNvidiaGpu = False")));
+    assert_eq!(value(&env, "VICTORY_THIN"), None, "not the Windows tuned set");
+}

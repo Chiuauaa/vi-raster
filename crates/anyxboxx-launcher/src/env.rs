@@ -12,12 +12,18 @@ use crate::profile::Profile;
 /// One override typed by the user: `KEY=VALUE`.
 pub type Pair = (String, String);
 
+/// Whether `key` names a setting a profile or an override may set: VIctory's (`VICTORY_`) or Proton's
+/// translation layers' (`VKD3D_` for Direct3D 12, `DXVK_` for DXGI).
+pub fn is_setting(key: &str) -> bool {
+    ["VICTORY_", "VKD3D_", "DXVK_"].iter().any(|prefix| key.starts_with(prefix))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EnvError {
     #[error("line {0}: expected KEY=VALUE, got '{1}'")]
     Syntax(usize, String),
     #[error(
-        "line {0}: '{1}' is not a VIctory or Proton setting (names start with VICTORY_ or VKD3D_)"
+        "line {0}: '{1}' is not a VIctory or Proton setting (names start with VICTORY_, VKD3D_ or DXVK_)"
     )]
     Key(usize, String),
     #[error("line {0}: '{1}' has no value (use 0 to turn a switch off)")]
@@ -40,7 +46,7 @@ pub fn parse_overrides(text: &str) -> Result<Vec<Pair>, EnvError> {
             .ok_or_else(|| EnvError::Syntax(number, line.to_string()))?;
         let key = key.trim();
         let value = value.trim();
-        if !(key.starts_with("VICTORY_") || key.starts_with("VKD3D_"))
+        if !is_setting(key)
             || !key
                 .chars()
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')

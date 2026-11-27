@@ -21,6 +21,7 @@ threads. Everything below cuts the layer's share; whether the title fits is meas
 | Disk mode for DirectStorage: disk-order (C-SCAN) start over 1,024 waiting reads per queue, at most 2 file reads at once, inflate/BCPack on every worker; `VICTORY_DSTORAGE_HDD=1` or Windows seek-penalty detection | `third_party/victory/crates/victory-hle/src/modules/dstorage.rs` | 7 unit tests; Python model on this machine's 5,400 rpm disk: 10.1 → 20.2 MB/s for random 48-512 KiB reads (measured) |
 | Worker pools 3/2/2 + 1 pipeline worker under 8 logical CPUs (was 8/6/4 + 3) | `crates/anyxboxx/src/run/settings.rs` | unit tests; not measured in the game |
 | `anyxboxx run --console series-s` passed on to `victory run` | `crates/anyxboxx/src/run/` | unit test |
+| `linux-nvidia` profile (CLI `--profile linux-nvidia` and the launcher): linux-amd's Proton values for an 8 GB card and `DXVK_CONFIG=dxgi.hideNvidiaGpu = False`; profiles and overrides accept `DXVK_` names | `crates/anyxboxx/src/run/settings.rs`, `crates/anyxboxx-launcher/profiles.toml` | unit tests; not measured in the game |
 | `rdpru` replaced by `rdtsc; nop` at its first fault (`VICTORY_PATCH_RDPRU=0` to emulate each time) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test running the patched code |
 | Console-only instruction decoder rewritten from the Intel and AMD encodings (XCL's GPL-2.0-only copy removed); fixes a `clzero` loop taken from a `cmp` without rax, and loops behind segment prefixes | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 unit tests; same answers as the old decoder on 3 million generated inputs apart from those two fixes |
 
@@ -44,6 +45,18 @@ anyxboxx run --game-dir <your package> --console series-s `
 - `VICTORY_PORT_CONSTANTS=1`: the title's 185 MB constants heap opened in place (no 17 MB/frame upload, no
   ~6,000 constant fills a frame on the CPU). Off by default upstream: check the log and the picture.
 - Mesh-shader draws (foliage among them) are dropped on Pascal: the frame still runs (counted as `DROPPED`).
+
+## The GTX 1070 under vkd3d-proton (measured)
+
+vkd3d-proton 3.2 (Proton Experimental), NVIDIA 580.196.7, a probe of our own: shader model 6.6, resource binding
+tier 3, wave ops with 32 lanes, 64-bit atomics on typed and descriptor-heap resources,
+`OpenExistingHeapFromAddress` (it opened 1 MiB of our memory), DXR tier 1.0 (too slow on Pascal to use); no mesh
+shaders, no native 16-bit ops (the translator never asks for them). By default DXVK's `dxgi.dll` reports the card
+as an AMD one (vendor 0x1002, device 0x73df): the `linux-nvidia` profile turns that off.
+
+VIctory's shader tests on the card (`victory-shader` lib, Wine, `--test-threads=1`): 315 passed, 1 failed:
+`stub_pipeline_is_created` expects the runtime to refuse a DXIL container with a wrong digest, which vkd3d-proton
+does not check. Mesh tests skip (no mesh shaders).
 
 ## What to measure first (diagnostics build)
 

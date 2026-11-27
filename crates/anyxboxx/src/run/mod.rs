@@ -11,7 +11,7 @@ use std::process::Command;
 
 use clap::{Args, ValueEnum};
 
-pub use settings::{ALWAYS, LINUX_AMD, QUALITY, TUNED, logical_cpus, pool_sizes};
+pub use settings::{ALWAYS, LINUX_AMD, LINUX_NVIDIA, QUALITY, TUNED, logical_cpus, pool_sizes};
 pub use steps::{
     Env, GAME_EXE, PRECOMPILED_DLLS, SHADERS, Victory, environment, game_exe, status, warm_archives,
 };
@@ -23,6 +23,9 @@ pub enum Profile {
     WindowsNvidia,
     /// Linux (Proton) + AMD measured set (`LINUX_AMD`, including `VKD3D_CONFIG=descriptor_heap`).
     LinuxAmd,
+    /// Linux (Proton) + NVIDIA set (`LINUX_NVIDIA`: the Proton values for an 8 GB card, and DXVK told not to
+    /// hide the NVIDIA card). Not measured in the game.
+    LinuxNvidia,
     /// VIctory's own defaults (no profile variables).
     Defaults,
 }
