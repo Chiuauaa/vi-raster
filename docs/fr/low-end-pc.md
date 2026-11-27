@@ -93,6 +93,14 @@ approximation. Tests : ceux de la traduction et deux dessins par le repli sur la
 la copie porte l'attribut). Les pipelines vertex/pixel ordinaires (dessins indexés) restent refusés : un coin y est
 partagé par plusieurs triangles. La clé de traduction change, donc la première partie retraduit les shaders.
 
+Première partie avec eux (2026-11-27 21:25 UTC, mesuré) : 282 pipelines de dessin du repli faits, 3 encore refusés
+(les trois mêmes pixel shaders qu'avant), puis après 3 min le processus est mort dans le pilote
+(`vkCreateGraphicsPipelines Exception 0xc0000005 in Unix call`) en faisant un pipeline refusé auparavant (l'un des
+deux en cours). Lequel, pas encore trouvé. Pas les registres d'entrée : une paire synthétique du repli qui utilise
+les 32 rangées, avec et sans les remplaçants, est faite sur la carte. `VICTORY_PIPELINE_TRACE=1` écrit chaque
+pipeline graphique avant et après sa création : celui où meurt le pilote est le dernier sans son « made » ;
+`VICTORY_BARY_STANDINS=0` coupe les remplaçants (refusés comme avant).
+
 ## La mémoire à 16 Go (lu dans le code, pas mesuré)
 
 - Le mode « hôte limité » de VIctory est déjà actif sur tout PC de 32 Go ou moins (`residency::limited_host_ram`) :

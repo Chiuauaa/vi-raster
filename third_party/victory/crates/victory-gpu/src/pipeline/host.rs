@@ -652,16 +652,21 @@ impl HostPipeline {
             ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
-            if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
-            }
-            super::library::pipeline(
-                name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateGraphicsPipelineState(desc) },
-            )
+            let what = if desc.GS.BytecodeLength > 0 { "graphics + rectangles" } else { "graphics" };
+            super::trace_making(what, &shaders);
+            let made = if depth_bounds {
+                graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name)
+            } else {
+                super::library::pipeline(
+                    name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+                )
+            };
+            super::trace_made(what, &shaders, &made);
+            made
         };
         let mut library_key = name(rect_gs.as_ref());
         let mut made = make(&desc, &library_key);

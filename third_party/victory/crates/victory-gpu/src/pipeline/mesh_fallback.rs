@@ -292,6 +292,7 @@ pub(super) fn pipeline(
         &[&vs.dxil, &code_bytes(&ps_code)],
         &state,
     );
+    super::trace_making("mesh fallback draw", &shaders);
     let made = if depth_bounds {
         graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &library_name)
     } else {
@@ -303,6 +304,7 @@ pub(super) fn pipeline(
             || unsafe { host.device.CreateGraphicsPipelineState(&desc) },
         )
     };
+    super::trace_made("mesh fallback draw", &shaders, &made);
     let pso = match made {
         Ok(pso) => pso,
         Err(e) => {

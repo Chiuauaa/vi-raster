@@ -1065,8 +1065,14 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             let on = o3.BarycentricsSupported.as_bool();
-            tracing::info!(barycentrics = on, "host barycentrics (without: the mesh fallback writes stand-ins)");
-            victory_shader::emit::set_host_barycentrics(on);
+            // `VICTORY_BARY_STANDINS=0`: as before the stand-ins (such pipelines refused again).
+            let standins = std::env::var_os("VICTORY_BARY_STANDINS").is_none_or(|v| v != "0");
+            tracing::info!(
+                barycentrics = on,
+                standins,
+                "host barycentrics (without: the mesh fallback writes stand-ins unless VICTORY_BARY_STANDINS=0)"
+            );
+            victory_shader::emit::set_host_barycentrics(on || !standins);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

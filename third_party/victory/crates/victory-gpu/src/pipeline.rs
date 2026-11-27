@@ -341,6 +341,28 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// counters) and gets none, and a copy's pages are overwritten from title
 /// memory when the title writes them.
 #[cfg(windows)]
+/// `VICTORY_PIPELINE_TRACE=1`: a line before every graphics pipeline the
+/// host is asked to make and one after, so a pipeline the driver dies on is
+/// the last "making" without its "made" (the log goes out unbuffered).
+pub(crate) fn trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// [`trace_on`]'s "making" line.
+pub(crate) fn trace_making(what: &str, shaders: &dyn std::fmt::Debug) {
+    if trace_on() {
+        tracing::info!(what, ?shaders, "pipeline trace: making");
+    }
+}
+
+/// [`trace_on`]'s "made" line.
+pub(crate) fn trace_made<T, E>(what: &str, shaders: &dyn std::fmt::Debug, made: &Result<T, E>) {
+    if trace_on() {
+        tracing::info!(what, ?shaders, ok = made.is_ok(), "pipeline trace: made");
+    }
+}
+
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))

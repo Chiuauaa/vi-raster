@@ -194,13 +194,53 @@ fn format_name(format: i32) -> &'static str {
 /// Linux's count of this process's memory, in KiB: resident anonymous,
 /// file, shared, and swapped; and the PC's available memory.
 fn process_memory() -> Option<[u64; 5]> {
-    let status = std::fs::read_to_string("Z:\\proc\\self\\status")
-        .or_else(|_| std::fs::read_to_string("/proc/self/status"))
-        .ok()?;
+    let status = match own_status_path() {
+        Some(path) => std::fs::read_to_string(path).ok()?,
+        None => std::fs::read_to_string("/proc/self/status").ok()?,
+    };
     let meminfo = std::fs::read_to_string("Z:\\proc\\meminfo")
         .or_else(|_| std::fs::read_to_string("/proc/meminfo"))
         .unwrap_or_default();
     Some(parse_memory(&status, &meminfo))
+}
+
+/// This process's `status` under Wine. `Z:\\proc\\self` is not it: Wine has
+/// the wineserver read such files, so `self` is the wineserver. The process
+/// is the one whose command line starts with this executable's file name
+/// (Wine puts the Windows command line there; the launcher, which names our
+/// executable only as an argument, is not taken). Looked for once.
+fn own_status_path() -> Option<&'static str> {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let exe = exe.file_name()?.to_string_lossy().to_ascii_lowercase();
+        let found: Vec<String> = std::fs::read_dir("Z:\\proc")
+            .ok()?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|pid| {
+                std::fs::read(format!("Z:\\proc\\{pid}\\cmdline"))
+                    .is_ok_and(|cmdline| starts_with_exe(&cmdline, &exe))
+            })
+            .collect();
+        if found.len() != 1 {
+            tracing::warn!(?found, %exe, "memwatch: not one process of this executable; process memory not read");
+            return None;
+        }
+        tracing::info!(pid = %found[0], "memwatch: this process's Linux memory is read from its /proc entry");
+        Some(format!("Z:\\proc\\{}\\status", found[0]))
+    })
+    .as_deref()
+}
+
+/// Whether the first argument of a `/proc/<pid>/cmdline` (NUL or space
+/// separated, quoted or not) is a path to `exe` (a lower-case file name).
+fn starts_with_exe(cmdline: &[u8], exe: &str) -> bool {
+    let text = String::from_utf8_lossy(cmdline).to_ascii_lowercase();
+    let text = text.trim_start_matches('"');
+    let first = text.split(['\0', '"']).next().unwrap_or("");
+    let first = if first.ends_with(exe) { first } else { first.split(' ').next().unwrap_or("") };
+    first.ends_with(exe) && first.rsplit(['\\', '/']).next() == Some(exe)
 }
 
 /// [`process_memory`] from the text of `/proc/self/status` and `/proc/meminfo`.
@@ -358,6 +398,24 @@ mod tests {
         }
         let [anon, ..] = process_memory().expect("readable");
         assert!(anon > 0);
+        // Ours, not the wineserver's (which `Z:\\proc\\self` is).
+        let status = std::fs::read_to_string(own_status_path().expect("this process found")).unwrap();
+        assert!(!status.contains("wineserver"), "{status}");
+    }
+
+    /// The process is told by its first argument, not by our name among
+    /// the arguments (the launcher's).
+    #[test]
+    fn the_process_is_told_by_its_first_argument() {
+        assert!(starts_with_exe(b"Z:\\games\\target\\release\\victory.exe\0--x\0", "victory.exe"));
+        assert!(starts_with_exe(b"\"Z:\\a b\\victory.exe\" --x", "victory.exe"));
+        assert!(starts_with_exe(b"/home/u/victory.exe", "victory.exe"));
+        assert!(!starts_with_exe(
+            b"Z:\\anyxboxx.exe\0run\0--victory-exe\0Z:\\release\\victory.exe\0",
+            "victory.exe"
+        ));
+        assert!(!starts_with_exe(b"Z:\\x\\notvictory.exe", "victory.exe"));
+        assert!(!starts_with_exe(b"", "victory.exe"));
     }
 
     #[test]

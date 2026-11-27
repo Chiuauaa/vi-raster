@@ -91,6 +91,14 @@ through the fallback on the card (weights add to 1 and vary; the copy holds the 
 pipelines (indexed draws) stay refused: there a corner is shared by several triangles. The translation key changes,
 so the first run translates shaders again.
 
+First game run with them (2026-11-27 21:25 UTC, measured): 282 fallback draw pipelines made, 3 still refused (the
+same three pixel shaders as before), then after 3 min the process died in the driver
+(`vkCreateGraphicsPipelines Exception 0xc0000005 in Unix call`) while making a pipeline that was refused before
+(one of two in flight). Not yet found which. Not the input registers: a synthetic fallback pair using all 32 rows,
+with and without the stand-ins, is made on the card. `VICTORY_PIPELINE_TRACE=1` logs each graphics pipeline before
+and after it is made, so the one the driver dies on is the last without its "made"; `VICTORY_BARY_STANDINS=0` turns
+the stand-ins off (refused as before).
+
 ## RAM at 16 GB (read from the code, not measured)
 
 - VIctory's "limited host" mode is already on for any PC with 32 GB or less (`residency::limited_host_ram`):
