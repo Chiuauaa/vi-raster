@@ -22,6 +22,7 @@ threads. Everything below cuts the layer's share; whether the title fits is meas
 | Worker pools 3/2/2 + 1 pipeline worker under 8 logical CPUs (was 8/6/4 + 3) | `crates/anyxboxx/src/run/settings.rs` | unit tests; not measured in the game |
 | `anyxboxx run --console series-s` passed on to `victory run` | `crates/anyxboxx/src/run/` | unit test |
 | `linux-nvidia` profile (CLI `--profile linux-nvidia` and the launcher): linux-amd's Proton values for an 8 GB card and `DXVK_CONFIG=dxgi.hideNvidiaGpu = False`; profiles and overrides accept `DXVK_` names | `crates/anyxboxx/src/run/settings.rs`, `crates/anyxboxx-launcher/profiles.toml` | unit tests; not measured in the game |
+| SSE4a `extrq`/`insertq` immediate forms and `rdpid r8..r15` replaced at their first fault by a jump to a stub doing the same with Intel instructions (`VICTORY_PATCH_SSE4A=0`, `VICTORY_PATCH_RDPID=0` to emulate each time) | `third_party/victory/crates/victory-loader/src/console_stubs.rs` | stubs run on the CPU against the reference for 6,000 random fields each, all registers and flags checked; a test of the first-fault patch |
 | `rdpru` replaced by `rdtsc; nop` at its first fault (`VICTORY_PATCH_RDPRU=0` to emulate each time) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test running the patched code |
 | Console-only instruction decoder rewritten from the Intel and AMD encodings (XCL's GPL-2.0-only copy removed); fixes a `clzero` loop taken from a `cmp` without rax, and loops behind segment prefixes | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 unit tests; same answers as the old decoder on 3 million generated inputs apart from those two fixes |
 
@@ -61,8 +62,9 @@ does not check. Mesh tests skip (no mesh shaders).
 ## What to measure first (diagnostics build)
 
 1. Exceptions from console-only instructions: the log line `a console CPU instruction this CPU lacks` and the
-   per-site counts. `rdpid`, lone `clzero` and SSE4a `extrq`/`insertq` are emulated on every pass today;
-   `clwb`, `monitorx`/`mwaitx`, `rdpru` (this branch) and `clzero` loops are patched after the first fault.
+   per-site counts. Patched after the first fault: `clwb`, `monitorx`/`mwaitx`, `clzero` loops, and on this
+   branch `rdpru`, the SSE4a immediate forms and `rdpid r8..r15`. Still emulated on every pass: lone `clzero`,
+   the SSE4a register forms and `rdpid` of rax..rdi (4 bytes: too short for a jump).
 2. `dstorage: last 5.0 s` debug lines: `mb_per_s`, `reading_workers`, `waiting` with and without
    `VICTORY_DSTORAGE_HDD=1`.
 3. CPU per thread (`VICTORY_PROFILE=<from>,<to>,<ms>,<file>`): the title's threads against ours.
@@ -70,8 +72,8 @@ does not check. Mesh tests skip (no mesh shaders).
 
 ## Next, in order
 
-1. Patch the remaining console-only instructions at their first fault (SSE4a immediate forms through a stub,
-   `rdpid`), after step 1 above says they are hot.
+1. If step 1 above shows the 4-byte forms hot: patch them by relocating the following instruction into the stub
+   (needs a length decoder and no branch target inside the moved bytes).
 2. Rewrite `emulate` in `victory-loader/src/console_insn.rs`: its steps were ported from XCL's `eh.rs`,
    GPL-2.0-only, which a GPL-3.0-or-later program cannot include (AGENTS.md rule 10). The decoder it used
    (`console_insn_decode.rs`, XCL's `insn.rs`) is replaced on this branch by `console_decode.rs`, written from

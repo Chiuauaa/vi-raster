@@ -23,6 +23,10 @@
 
 #[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
+mod console_decode;
+#[cfg(windows)]
+mod console_stubs;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;

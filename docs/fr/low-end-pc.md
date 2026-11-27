@@ -24,6 +24,7 @@ si le titre tient.
 | Pools de workers 3/2/2 + 1 worker de pipelines sous 8 processeurs logiques (au lieu de 8/6/4 + 3) | `crates/anyxboxx/src/run/settings.rs` | tests unitaires ; pas mesuré dans le jeu |
 | `anyxboxx run --console series-s` transmis à `victory run` | `crates/anyxboxx/src/run/` | test unitaire |
 | Profil `linux-nvidia` (CLI `--profile linux-nvidia` et le lanceur) : les valeurs Proton de linux-amd pour une carte de 8 Go et `DXVK_CONFIG=dxgi.hideNvidiaGpu = False` ; profils et surcharges acceptent les noms `DXVK_` | `crates/anyxboxx/src/run/settings.rs`, `crates/anyxboxx-launcher/profiles.toml` | tests unitaires ; pas mesuré dans le jeu |
+| Formes immédiates `extrq`/`insertq` SSE4a et `rdpid r8..r15` remplacées à leur première faute par un saut vers un stub qui fait la même chose avec des instructions Intel (`VICTORY_PATCH_SSE4A=0`, `VICTORY_PATCH_RDPID=0` pour émuler à chaque fois) | `third_party/victory/crates/victory-loader/src/console_stubs.rs` | stubs exécutés sur le processeur contre la référence sur 6 000 champs aléatoires chacun, tous les registres et drapeaux vérifiés ; un test du patch à la première faute |
 | `rdpru` remplacé par `rdtsc; nop` à sa première faute (`VICTORY_PATCH_RDPRU=0` pour émuler à chaque fois) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test qui exécute le code patché |
 | Décodeur des instructions console réécrit d'après les encodages Intel et AMD (copie GPL-2.0 de XCL retirée) ; corrige une boucle `clzero` reconnue sur un `cmp` sans rax, et les boucles derrière un préfixe de segment | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 tests unitaires ; mêmes réponses que l'ancien décodeur sur 3 millions d'entrées générées, hors ces deux corrections |
 
@@ -66,9 +67,9 @@ vkd3d-proton ne vérifie pas. Les tests mesh sont sautés (pas de mesh shaders).
 ## À mesurer d'abord (build diagnostics)
 
 1. Exceptions des instructions propres à la console : la ligne `a console CPU instruction this CPU lacks` et les
-   comptes par site. `rdpid`, `clzero` seul et `extrq`/`insertq` SSE4a sont émulés à chaque passage
-   aujourd'hui ; `clwb`, `monitorx`/`mwaitx`, `rdpru` (cette branche) et les boucles `clzero` sont patchés après la
-   première faute.
+   comptes par site. Patchés après la première faute : `clwb`, `monitorx`/`mwaitx`, les boucles `clzero`, et sur
+   cette branche `rdpru`, les formes immédiates SSE4a et `rdpid r8..r15`. Encore émulés à chaque passage : `clzero`
+   seul, les formes registre SSE4a et `rdpid` de rax..rdi (4 octets : trop courts pour un saut).
 2. Les lignes de débogage `dstorage: last 5.0 s` : `mb_per_s`, `reading_workers`, `waiting`, avec et sans
    `VICTORY_DSTORAGE_HDD=1`.
 3. Le processeur par thread (`VICTORY_PROFILE=<de>,<à>,<ms>,<fichier>`) : les threads du titre contre les nôtres.
@@ -76,8 +77,8 @@ vkd3d-proton ne vérifie pas. Les tests mesh sont sautés (pas de mesh shaders).
 
 ## Ensuite, dans l'ordre
 
-1. Patcher les instructions console restantes à leur première faute (formes immédiates SSE4a par un stub,
-   `rdpid`), une fois que l'étape 1 ci-dessus dit qu'elles sont chaudes.
+1. Si l'étape 1 ci-dessus montre les formes de 4 octets chaudes : les patcher en déplaçant l'instruction suivante
+   dans le stub (il faut un décodeur de longueurs et aucune cible de saut dans les octets déplacés).
 2. Réécrire `emulate` dans `victory-loader/src/console_insn.rs` : ses étapes viennent de `eh.rs` de XCL,
    GPL-2.0 seulement, qu'un programme GPL-3.0-or-later ne peut pas inclure (règle 10 d'AGENTS.md). Le décodeur
    qu'il utilisait (`console_insn_decode.rs`, le `insn.rs` de XCL) est remplacé sur cette branche par

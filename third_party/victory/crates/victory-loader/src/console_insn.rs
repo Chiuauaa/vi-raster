@@ -6,8 +6,7 @@
 //! ported from XCL (github.com/ivall/xcl, GPL-2.0-only) `eh.rs` `emulate_console_only`, which a
 //! GPL-3.0-or-later program cannot carry: still to be rewritten (docs/low-end-pc.md).
 
-#[path = "console_decode.rs"]
-mod decode;
+use crate::console_decode as decode;
 
 use decode::ConsoleOnly;
 use std::cell::Cell;
@@ -80,6 +79,62 @@ fn patches_rdpru() -> bool {
 
 /// What replaces the 3 bytes of `rdpru`: `rdtsc` (`0f 31`, edx:eax, no flags) and `nop`.
 const RDPRU_PATCH: [u8; 3] = [0x0f, 0x31, 0x90];
+
+/// Whether the SSE4a immediate forms (`extrq xmm, imm8, imm8`, `insertq xmm, xmm, imm8, imm8`: 6-7
+/// bytes) and the 5-byte `rdpid r8..r15` are replaced the first time they fault by a jump to code
+/// of ours doing the same with instructions an Intel CPU has ([`crate::console_stubs`]), so they
+/// never fault again. The register forms (4 bytes) and `rdpid` of rax..rdi (4 bytes) are too short
+/// for a `jmp rel32`: still emulated each time. On by default; `VICTORY_PATCH_SSE4A=0` and
+/// `VICTORY_PATCH_RDPID=0` emulate each time.
+fn patches(var: &'static str, on: &'static std::sync::OnceLock<bool>) -> bool {
+    *on.get_or_init(|| std::env::var_os(var).is_none_or(|v| v != "0"))
+}
+
+fn patches_sse4a() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    patches("VICTORY_PATCH_SSE4A", &ON)
+}
+
+fn patches_rdpid() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    patches("VICTORY_PATCH_RDPID", &ON)
+}
+
+/// Replaces the instruction at `at`, whose bytes are `was` (5 to 8 of them), by a jump to code
+/// `make` writes for an address in [`STUBS`] (`None`: it cannot), padded with no-ops: whether it
+/// did. One store replaces the whole instruction, so a thread is either before it or past it.
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped, and the code `make` gives does what the
+/// instruction does, then jumps to `at + was.len()`.
+unsafe fn patch_via_stub(at: usize, was: &[u8], make: impl FnOnce(usize) -> Option<Vec<u8>>) -> bool {
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    if stubs.is_none() {
+        *stubs = near(at).map(|place| (place, 0));
+    }
+    let Some((place, used)) = stubs.as_mut() else {
+        return false;
+    };
+    let stub = *place + *used;
+    let (Some(body), Some(jump)) = (make(stub), crate::console_stubs::patch_bytes(at, stub, was.len())) else {
+        return false;
+    };
+    if *used + body.len() > STUBS_LEN {
+        return false;
+    }
+    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        *used += body.len().next_multiple_of(16);
+        match was.len() {
+            5 => patch::<5>(at, was.try_into().unwrap(), jump.try_into().unwrap()),
+            6 => patch::<6>(at, was.try_into().unwrap(), jump.try_into().unwrap()),
+            7 => patch::<7>(at, was.try_into().unwrap(), jump.try_into().unwrap()),
+            8 => patch::<8>(at, was.try_into().unwrap(), jump.try_into().unwrap()),
+            _ => false,
+        }
+    }
+}
 
 /// Whether a `clzero` loop ([`ConsoleOnly::ClzeroLoop`]) is replaced the first time it faults
 /// by a jump to the same loop with plain stores ([`clzero_stub`]). Run cpu-5 (the dorm): 25,000
@@ -512,6 +567,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             ctx.Rdx = v >> 32;
         }
         ConsoleOnly::Rdpid(r) => {
+            if len == 5
+                && patches_rdpid()
+                // SAFETY: the title's code, where the instruction just faulted; the stub puts the
+                // processor number in the register and changes nothing else.
+                && unsafe { patch_via_stub(rip, &code[..5], |stub| crate::console_stubs::rdpid_stub(rip, 5, stub, r)) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
             // SAFETY: no preconditions.
             let cpu = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() } as u64;
             let regs: [&mut u64; 16] = [
@@ -521,6 +585,33 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             *regs[r as usize & 15] = cpu;
         }
         // the low quadword changes; the high one is zeroed, as a Zen 5 does
+        ConsoleOnly::Extrq { dst, src: None, len: field, idx } if patches_sse4a() && (5..=8).contains(&len) => {
+            // SAFETY: the title's code, where the instruction just faulted; the stub extracts
+            // the field as the emulation below does.
+            if unsafe { patch_via_stub(rip, &code[..len], |stub| crate::console_stubs::extrq_imm_stub(rip, len, stub, dst, field, idx)) } {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
+            // This pass still emulated.
+            // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
+            let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
+            let d = &mut x[dst as usize & 15];
+            d.Low = decode::extrq(d.Low, field, idx);
+            d.High = 0;
+        }
+        ConsoleOnly::Insertq { dst, src, reg: false, len: field, idx } if patches_sse4a() && (5..=8).contains(&len) => {
+            // SAFETY: as for extrq.
+            if unsafe { patch_via_stub(rip, &code[..len], |stub| crate::console_stubs::insertq_imm_stub(rip, len, stub, dst, src, field, idx)) } {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
+            // SAFETY: as above.
+            let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
+            let s = x[src as usize & 15];
+            let d = &mut x[dst as usize & 15];
+            d.Low = decode::insertq(d.Low, s.Low, field, idx);
+            d.High = 0;
+        }
         ConsoleOnly::Extrq { dst, src, len, idx } => {
             // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
@@ -647,6 +738,44 @@ mod tests {
             let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             VirtualQuery(page.cast(), &mut m, size_of_val(&m));
             assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// `extrq xmm1, 8, 4` and `rdpid r9` in a page of their own: each is emulated once and replaced
+    /// by a jump to a stub ([`crate::console_stubs`]); the emulated pass gives the right result.
+    #[test]
+    fn sse4a_and_rdpid_sites_become_jumps_at_their_first_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        // SAFETY: memory of our own, read and written within its page; nothing of it runs.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let extrq = [0x66, 0x0f, 0x78, 0xc1, 8, 4]; // extrq xmm1, 8, 4
+            let rdpid = [0xf3, 0x41, 0x0f, 0xc7, 0xf9]; // rdpid r9
+            std::ptr::copy_nonoverlapping(extrq.as_ptr(), page.add(0x10), extrq.len());
+            std::ptr::copy_nonoverlapping(rdpid.as_ptr(), page.add(0x20), rdpid.len());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old), 0);
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = page as u64 + 0x10;
+            context.Anonymous.FltSave.XmmRegisters[1].Low = 0xabcd_ef12;
+            context.Anonymous.FltSave.XmmRegisters[1].High = 7;
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+            assert_eq!(context.Rip, page as u64 + 0x16);
+            let x1 = context.Anonymous.FltSave.XmmRegisters[1];
+            assert_eq!((x1.Low, x1.High), (0xf1, 0)); // bits 4..12 of 0xabcdef12
+            context.Rip = page as u64 + 0x20;
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+            assert_eq!(context.Rip, page as u64 + 0x25);
+            if patches_sse4a() {
+                assert_eq!(*page.add(0x10), 0xe9, "extrq became a jump");
+            }
+            if patches_rdpid() {
+                assert_eq!(*page.add(0x20), 0xe9, "rdpid became a jump");
+            }
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }
