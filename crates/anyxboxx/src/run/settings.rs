@@ -168,7 +168,16 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
     // estimate (no flicker as the view turns): GPU only, +0.22 ms at 1280x720 measured on a GTX 1070.
     ("VICTORY_AMBIENT_AO", "1,1.5"),
     ("VICTORY_AMBIENT_SMOOTH", "150,1.5"),
+    // Zero-copy title memory (LINUX_NVIDIA_ZERO_COPY) stays off here until it is measured in the game.
 ];
+
+/// Zero-copy title memory for `linux-nvidia`, NOT applied by the profile (untested in the game): the GPU reads and
+/// writes title memory in place through vkd3d-proton's `OpenExistingHeapFromAddress1` instead of host copies.
+/// `VICTORY_INPLACE=2`: windows and title buffers in private memory; `VICTORY_INPLACE_VIEWS=1`: also the page pool's
+/// views, through a view of ours (Wine only; victory-gpu `inplace/wine.rs`). Needs `VICTORY_LATE_WAIT=0`, which the
+/// profile sets. Turn it on with `--override VICTORY_INPLACE=2 --override VICTORY_INPLACE_VIEWS=1`
+/// (docs/low-end-pc.md).
+pub const LINUX_NVIDIA_ZERO_COPY: &[(&str, &str)] = &[("VICTORY_INPLACE", "2"), ("VICTORY_INPLACE_VIEWS", "1")];
 
 /// Picture first (`--quality`): applied after the tuned set, before `--override`.
 pub const QUALITY: &[(&str, &str)] = &[

@@ -48,6 +48,9 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 use windows_sys::Win32::System::Memory as mem;
 
+/// View memory in place under Wine (`VICTORY_INPLACE_VIEWS`).
+mod wine;
+
 /// The unit heaps and placed buffers are cut on, and the console's page.
 const K64: usize = 64 << 10;
 /// The host's write watching (not in windows-sys' memory module).
@@ -71,7 +74,10 @@ pub(crate) fn probe_level() -> u8 {
 /// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
 /// memory (the page pool) is turned down here: its section is made
 /// reserved, which the host refuses, and what a view shows changes when
-/// the title maps pages.
+/// the title maps pages. Under Wine, `VICTORY_INPLACE_VIEWS=1` takes view
+/// memory that is one run of a section too, through a view of ours
+/// ([`wine`]); the level still says which kinds (1 windows, 2 also title
+/// buffers).
 ///
 /// What it assumes, for 2: nothing reads title memory that a submission
 /// not yet run writes through such a buffer. With every submission waited
@@ -137,8 +143,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
+    // View memory: known from the runtime without asking Windows. Under
+    // Wine, if asked for, through a view of ours ([`wine`]).
     if cover(start as usize, len as usize) != Cover::None {
+        if let Some(placed) = wine::place_for(start, len, window) {
+            return Some(placed);
+        }
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -219,6 +229,9 @@ fn say() {
         s[6],
         s[7]
     );
+    if let Some(line) = wine::line() {
+        tracing::info!("{line}");
+    }
 }
 
 /// What a heap is opened on.
@@ -311,6 +324,9 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    // A handle's number given out again: regions opened on the section that
+    // had it are forgotten (our view of it stays mapped, below).
+    wine::section_gone(section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -327,7 +343,10 @@ pub fn title_memory_section_gone(section: usize) {
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
-    if let Some(base) = whole.filter(|&base| base != 0) {
+    // Heaps opened on our view of it ([`wine`]) may still be held by buffers
+    // not yet let go: then the view stays mapped, for good (shortcut).
+    let held = wine::section_gone(section);
+    if let Some(base) = whole.filter(|&base| base != 0 && !held) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
         // (`crate::watch::title_memory_reading`), which came before this.
@@ -846,6 +865,10 @@ pub(crate) struct Probe {
     /// A section made with `SEC_RESERVE` (as `xmem` makes the page pool)
     /// was refused.
     pub(crate) reserved_section_refused: bool,
+    /// A part of a view of a committed section (as `xmem` makes the page
+    /// pool under Wine) opens, and the GPU reads and writes the bytes
+    /// another view shows ([`wine::self_test`]).
+    pub(crate) view_part: bool,
 }
 
 /// Tries the openings on memory of the probe's own, made the way `xmem`
@@ -877,6 +900,9 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     unsafe {
         private(&mut p, &mut rig);
         section(&mut p, &mut rig);
+        let (view_part, lines) = wine::self_test(device);
+        p.view_part = view_part;
+        p.lines.extend(lines.into_iter().map(|line| format!("a view of ours (VICTORY_INPLACE_VIEWS): {line}")));
         if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
         }
@@ -1458,6 +1484,7 @@ pub(crate) mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+        assert!(probe.view_part, "a part of a view of a committed section in place");
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that

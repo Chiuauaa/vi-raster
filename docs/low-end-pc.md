@@ -25,6 +25,7 @@ threads. Everything below cuts the layer's share; whether the title fits is meas
 | SSE4a `extrq`/`insertq` immediate forms and `rdpid r8..r15` replaced at their first fault by a jump to a stub doing the same with Intel instructions (`VICTORY_PATCH_SSE4A=0`, `VICTORY_PATCH_RDPID=0` to emulate each time) | `third_party/victory/crates/victory-loader/src/console_stubs.rs` | stubs run on the CPU against the reference for 6,000 random fields each, all registers and flags checked; a test of the first-fault patch |
 | `rdpru` replaced by `rdtsc; nop` at its first fault (`VICTORY_PATCH_RDPRU=0` to emulate each time) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test running the patched code |
 | Console-only instruction decoder rewritten from the Intel and AMD encodings (XCL's GPL-2.0-only copy removed); fixes a `clzero` loop taken from a `cmp` without rax, and loops behind segment prefixes | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 unit tests; same answers as the old decoder on 3 million generated inputs apart from those two fixes |
+| Zero-copy title memory under Wine/vkd3d-proton, opt-in: the page pool's views opened in place through a view of ours (`VICTORY_INPLACE_VIEWS=1`, with `VICTORY_INPLACE=1` or `2`); off in every profile | `third_party/victory/crates/victory-gpu/src/inplace/wine.rs`, `inplace.rs`; `LINUX_NVIDIA_ZERO_COPY` in `crates/anyxboxx/src/run/settings.rs` | unit tests (verdict, chunk lines) and WARP tests (written, not yet compiled); not measured in the game |
 
 ## Day-one settings to try (Windows first)
 
@@ -85,6 +86,83 @@ does not check. Mesh tests skip (no mesh shaders).
   `VICTORY_DSTORAGE_STAGING_MB=128`. `VICTORY_LIST_POOL_MB`, `VICTORY_STAGING_POOL_MB`,
   `VICTORY_VRAM_IDLE_MS` and `VICTORY_TEXTURE_MAX_SIZE`, named in older docs and presets, are not read by this
   code.
+
+## Zero-copy title memory on Linux (written, not measured)
+
+VIctory keeps a host copy ("mirror") of every title buffer and window of title memory a shader uses, finds what
+the title wrote, sends it up and fetches back what shaders wrote: CPU work on the 4 cores and RAM beside the
+title's own memory (about 22 GB private on the Windows runs, title memory and mirrors). In place, the GPU reads and
+writes the title's own bytes instead.
+
+Why `VICTORY_INPLACE=1` placed only one 2 MB window on Windows: it takes private memory only
+(`XMemVirtualAlloc`'s, committed whole). View memory, the page pool the title maps physical pages into, was
+turned down: Windows refuses its `SEC_RESERVE` section as a heap, and a heap opened on the title's own view
+would stop the title from mapping other pages there (error 87).
+
+What is different under Wine and vkd3d-proton (read from vkd3d-proton's source, `libs/vkd3d/device.c` and
+`memory.c`; not measured in the game):
+
+- `xmem` makes the page pool's section with `SEC_COMMIT` under Wine (a sparse file, free until touched).
+- `OpenExistingHeapFromAddress1` checks nothing about the address: it imports `[address, address + size)` with
+  `VK_EXT_external_memory_host` (the GTX 1070 driver reports 4 KiB for `minImportedHostPointerAlignment`). The plain
+  `OpenExistingHeapFromAddress` keeps Windows' rule (the base of a whole allocation, one protection);
+  `OpenExistingHeapFromFileMapping` maps the whole section, imports it and unmaps it: never used here.
+- When the import fails, vkd3d-proton does not fail: it hands back a heap of its own memory, and the GPU then
+  works on other bytes than the title's. Nothing in the call's result shows it.
+- Wine knows nothing of the import: `VirtualFree`/`VirtualProtect` never fail with error 87. If the title gave its
+  view another page, the GPU would keep the old one, unseen.
+
+What `VICTORY_INPLACE_VIEWS=1` does (Wine only; ignored with a warning elsewhere):
+
+- Each section gets one view of ours of all of it (already made for the landing code, `inplace::beside`), and
+  4 MiB-aligned stretches of that view around what is asked for are opened as heaps (regions). A region names
+  section pages, not title addresses, so it stays right whatever the title maps where. Never the title's own
+  views.
+- A title buffer or window whose 64 KiB pages are one run of one section (views that follow one another in
+  memory and in the section) becomes a buffer placed in a region: nothing is copied, tracked, sent up or fetched
+  back for it. Scattered pages stay copies.
+- When the title maps or unmaps pages at such an address, what is placed there is let go before the change
+  (`title_memory_freeing`, as for everything in place); the next use places it again or makes a copy.
+- Before the first region, a self-test on memory of its own (a committed section, two views, a part of one opened)
+  checks that the GPU reads what the CPU wrote through the other view and that its writes show there; if not, the
+  switch does nothing for the run. Each new region is then read once by the GPU (64 KiB) against what the CPU
+  reads there; most bytes different turns the switch off for the rest of the run.
+- `VICTORY_INPLACE_VIEWS_MB` (2048): the most bytes of all regions. A region is kept until its section goes
+  (nothing tells when its last buffer lets go of the heap), and our view of a section that had regions stays
+  mapped after it goes.
+- `VICTORY_INPLACE_PROBE=1` now also runs the self-test and logs it at start.
+
+To try it with the `linux-nvidia` profile (it is not applied by the profile; the set is `LINUX_NVIDIA_ZERO_COPY`
+in `crates/anyxboxx/src/run/settings.rs`):
+
+```sh
+anyxboxx run --profile linux-nvidia --game-dir <your package> \
+  --override VICTORY_INPLACE=2 --override VICTORY_INPLACE_VIEWS=1 --override VICTORY_INPLACE_PROBE=1
+```
+
+`VICTORY_INPLACE=1` limits it to windows outside buffers; `2` adds title buffers (not the big ones kept in the
+card's memory) and must not meet `VICTORY_LATE_WAIT=1` (the profile sets `0`).
+
+Risks (none measured):
+
+- The driver pins every page of a region: pages of the sparse file never touched become RAM, up to 4 MiB of slack
+  around each ask, and pinned pages cannot be swapped.
+- The GPU reads these buffers over PCIe 3.0 instead of from its own memory: frames may get slower even where the
+  CPU gets lighter.
+- Private memory under `VICTORY_INPLACE` 1/2 is opened on the title's own addresses: under Wine the title can free
+  those pages while the heap stands (no error 87); the runtime lets go first through its `VirtualFree` hook, but
+  a decommit made otherwise would leave the GPU on the old pages. Wine also implements write watches with page
+  protection: whether the NVIDIA driver imports such read-only pages is not known (the per-region look catches a
+  silent fallback only where the bytes are not zero).
+- Between the lookup of what a title address shows and the buffer's use, the title may map other pages there; the
+  same window exists in the Windows in-place path and in renderer port 1.
+- GPU writes through a placed buffer are not seen by the guards of other copies of the same pages (as with
+  renderer port 1).
+
+What to measure: the self-test lines (`in place views self-test:`), then every ten seconds the two `title memory
+in place` / `view memory in place` lines (regions, MB pinned, buffers placed, why asks were turned down, the
+look's verdicts); against a run without the switches: process private bytes and working set, CPU per thread of
+our workers, frame time, and the picture (wrong geometry or flicker means stale or other memory).
 
 ## What to measure first (diagnostics build)
 

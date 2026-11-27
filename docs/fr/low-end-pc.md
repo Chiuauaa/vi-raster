@@ -27,6 +27,7 @@ si le titre tient.
 | Formes immédiates `extrq`/`insertq` SSE4a et `rdpid r8..r15` remplacées à leur première faute par un saut vers un stub qui fait la même chose avec des instructions Intel (`VICTORY_PATCH_SSE4A=0`, `VICTORY_PATCH_RDPID=0` pour émuler à chaque fois) | `third_party/victory/crates/victory-loader/src/console_stubs.rs` | stubs exécutés sur le processeur contre la référence sur 6 000 champs aléatoires chacun, tous les registres et drapeaux vérifiés ; un test du patch à la première faute |
 | `rdpru` remplacé par `rdtsc; nop` à sa première faute (`VICTORY_PATCH_RDPRU=0` pour émuler à chaque fois) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test qui exécute le code patché |
 | Décodeur des instructions console réécrit d'après les encodages Intel et AMD (copie GPL-2.0 de XCL retirée) ; corrige une boucle `clzero` reconnue sur un `cmp` sans rax, et les boucles derrière un préfixe de segment | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 tests unitaires ; mêmes réponses que l'ancien décodeur sur 3 millions d'entrées générées, hors ces deux corrections |
+| Mémoire du titre sans copie sous Wine/vkd3d-proton, sur demande : les vues du pool de pages ouvertes en place à travers une vue à nous (`VICTORY_INPLACE_VIEWS=1`, avec `VICTORY_INPLACE=1` ou `2`) ; désactivé dans tous les profils | `third_party/victory/crates/victory-gpu/src/inplace/wine.rs`, `inplace.rs` ; `LINUX_NVIDIA_ZERO_COPY` dans `crates/anyxboxx/src/run/settings.rs` | tests unitaires (verdict, lignes de découpe) et tests WARP (écrits, pas encore compilés) ; pas mesuré dans le jeu |
 
 ## Réglages à essayer le premier jour (Windows d'abord)
 
@@ -89,6 +90,87 @@ vkd3d-proton ne vérifie pas. Les tests mesh sont sautés (pas de mesh shaders).
 - À essayer le premier jour (non mesuré) : `VICTORY_WINDOW_BUDGET_MB=1536`, `VICTORY_SNAPSHOT_POOL=64`,
   `VICTORY_DSTORAGE_STAGING_MB=128`. `VICTORY_LIST_POOL_MB`, `VICTORY_STAGING_POOL_MB`, `VICTORY_VRAM_IDLE_MS` et
   `VICTORY_TEXTURE_MAX_SIZE`, cités par d'anciens docs et préréglages, ne sont pas lus par ce code.
+
+## Mémoire du titre sans copie sous Linux (écrit, pas mesuré)
+
+VIctory garde une copie hôte (un « miroir ») de chaque tampon du titre et de chaque fenêtre de mémoire du titre
+qu'un shader utilise, cherche ce que le titre y a écrit, l'envoie et rapatrie ce que les shaders ont écrit : du
+travail processeur sur les 4 cœurs et de la RAM à côté de la mémoire du titre (environ 22 Go privés sur les essais
+Windows, mémoire du titre et miroirs). En place, le GPU lit et écrit directement les octets du titre.
+
+Pourquoi `VICTORY_INPLACE=1` n'a placé qu'une fenêtre de 2 Mo sous Windows : il ne prend que la mémoire privée
+(celle de `XMemVirtualAlloc`, engagée en entier). La mémoire de vues, le pool de pages où le titre projette ses pages
+physiques, était refusée : Windows refuse comme tas sa section `SEC_RESERVE`, et un tas ouvert sur la vue du titre
+l'empêcherait d'y projeter d'autres pages (erreur 87).
+
+Ce qui change sous Wine et vkd3d-proton (lu dans le source de vkd3d-proton, `libs/vkd3d/device.c` et `memory.c` ;
+pas mesuré dans le jeu) :
+
+- `xmem` crée la section du pool de pages en `SEC_COMMIT` sous Wine (un fichier creux, gratuit tant qu'il n'est
+  pas touché).
+- `OpenExistingHeapFromAddress1` ne vérifie rien de l'adresse : il importe `[adresse, adresse + taille)` par
+  `VK_EXT_external_memory_host` (le pilote de la GTX 1070 annonce 4 Kio pour `minImportedHostPointerAlignment`).
+  `OpenExistingHeapFromAddress` garde la règle de Windows (la base d'une allocation entière, une seule
+  protection) ; `OpenExistingHeapFromFileMapping` projette toute la section, l'importe puis la retire : jamais
+  utilisé ici.
+- Quand l'import échoue, vkd3d-proton n'échoue pas : il rend un tas de sa propre mémoire, et le GPU travaille
+  alors sur d'autres octets que ceux du titre. Rien dans le résultat de l'appel ne le montre.
+- Wine ignore tout de l'import : `VirtualFree`/`VirtualProtect` n'échouent jamais avec l'erreur 87. Si le titre
+  mettait une autre page dans sa vue, le GPU garderait l'ancienne, sans que rien ne le voie.
+
+Ce que fait `VICTORY_INPLACE_VIEWS=1` (sous Wine seulement ; ignoré avec un avertissement ailleurs) :
+
+- Chaque section reçoit une vue à nous de toute la section (déjà faite pour le code d'atterrissage,
+  `inplace::beside`), et des tronçons de cette vue alignés sur 4 Mio autour de ce qui est demandé sont ouverts
+  comme tas (des régions). Une région désigne des pages de la section, pas des adresses du titre : elle reste
+  juste quoi que le titre projette où. Jamais les vues du titre lui-même.
+- Un tampon ou une fenêtre du titre dont les pages de 64 Kio forment une seule suite d'une section (des vues qui
+  se suivent en mémoire et dans la section) devient un tampon placé dans une région : rien n'est copié, suivi,
+  envoyé ni rapatrié pour lui. Les pages éparses restent des copies.
+- Quand le titre projette ou retire des pages à une telle adresse, ce qui y est placé est lâché avant le
+  changement (`title_memory_freeing`, comme tout ce qui est en place) ; l'usage suivant le replace ou fait une copie.
+- Avant la première région, un auto-test sur une mémoire à lui (une section engagée, deux vues, une partie de
+  l'une ouverte) vérifie que le GPU lit ce que le processeur a écrit par l'autre vue et que ses écritures y
+  apparaissent ; sinon le réglage ne fait rien pour la partie. Chaque nouvelle région est ensuite lue une fois par
+  le GPU (64 Kio) et comparée à ce que lit le processeur ; une majorité d'octets différents coupe le réglage pour
+  le reste de la partie.
+- `VICTORY_INPLACE_VIEWS_MB` (2048) : le total maximal des régions. Une région est gardée jusqu'à ce que sa section
+  disparaisse (rien ne dit quand son dernier tampon lâche le tas), et notre vue d'une section qui a eu des régions
+  reste projetée après sa disparition.
+- `VICTORY_INPLACE_PROBE=1` lance aussi l'auto-test au démarrage et le journalise.
+
+Pour l'essayer avec le profil `linux-nvidia` (le profil ne l'applique pas ; l'ensemble est
+`LINUX_NVIDIA_ZERO_COPY` dans `crates/anyxboxx/src/run/settings.rs`) :
+
+```sh
+anyxboxx run --profile linux-nvidia --game-dir <votre paquet> \
+  --override VICTORY_INPLACE=2 --override VICTORY_INPLACE_VIEWS=1 --override VICTORY_INPLACE_PROBE=1
+```
+
+`VICTORY_INPLACE=1` se limite aux fenêtres hors tampons ; `2` y ajoute les tampons du titre (pas les gros, gardés
+dans la mémoire de la carte) et ne doit pas rencontrer `VICTORY_LATE_WAIT=1` (le profil met `0`).
+
+Risques (aucun mesuré) :
+
+- Le pilote épingle chaque page d'une région : les pages du fichier creux jamais touchées deviennent de la RAM,
+  jusqu'à 4 Mio de marge autour de chaque demande, et des pages épinglées ne peuvent pas aller dans le swap.
+- Le GPU lit ces tampons par le PCIe 3.0 au lieu de sa propre mémoire : les images peuvent ralentir même là où le
+  processeur est soulagé.
+- La mémoire privée de `VICTORY_INPLACE` 1/2 est ouverte aux adresses du titre lui-même : sous Wine le titre peut
+  libérer ces pages pendant que le tas existe (pas d'erreur 87) ; le runtime lâche d'abord par son crochet de
+  `VirtualFree`, mais un désengagement fait autrement laisserait le GPU sur les anciennes pages. Wine implémente
+  aussi les write watches par protection de page : on ne sait pas si le pilote NVIDIA importe ces pages en lecture
+  seule (le contrôle par région ne détecte un repli silencieux que là où les octets ne sont pas nuls).
+- Entre la recherche de ce que montre une adresse du titre et l'usage du tampon, le titre peut y projeter
+  d'autres pages ; la même fenêtre existe dans le chemin en place de Windows et dans le port de rendu 1.
+- Les écritures du GPU par un tampon placé ne sont pas vues par les gardes des autres copies des mêmes pages (comme
+  pour le port de rendu 1).
+
+À mesurer : les lignes de l'auto-test (`in place views self-test:`), puis toutes les dix secondes les deux lignes
+`title memory in place` / `view memory in place` (régions, Mo épinglés, tampons placés, raisons des refus, verdicts
+du contrôle) ; face à une partie sans ces réglages : octets privés et working set du processus, temps processeur
+par thread de nos workers, temps d'image, et l'image (une géométrie fausse ou un scintillement signifient une
+mémoire périmée ou autre).
 
 ## À mesurer d'abord (build diagnostics)
 
