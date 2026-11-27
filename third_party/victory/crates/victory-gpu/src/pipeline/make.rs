@@ -458,6 +458,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+/// Stack reserved for each pipeline worker.
+const PIPELINE_STACK: usize = 64 << 20;
+
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
@@ -505,6 +508,13 @@ fn workers() -> bool {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                // Translating and compiling a big shader runs deep: with
+                // the default 2 MiB all three workers of an i3-8100 run
+                // under Wine overflowed their stacks within a minute
+                // (2026-11-27), no worker was left and the world stayed
+                // black ("being made" stuck at 1,582). Reserved, not
+                // committed: only what is used costs memory.
+                .stack_size(PIPELINE_STACK)
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
