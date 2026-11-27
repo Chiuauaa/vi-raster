@@ -64,6 +64,24 @@ Les tests de shaders de VIctory sur la carte (`victory-shader` lib, Wine, `--tes
 1 échoué : `stub_pipeline_is_created` attend que le runtime refuse un conteneur DXIL au condensé faux, ce que
 vkd3d-proton ne vérifie pas. Les tests mesh sont sautés (pas de mesh shaders).
 
+## La mémoire à 16 Go (lu dans le code, pas mesuré)
+
+- Le mode « hôte limité » de VIctory est déjà actif sur tout PC de 32 Go ou moins (`residency::limited_host_ram`) :
+  les 20-25 Go mesurés l'étaient avec lui.
+- La mémoire du titre est engagée au mappage et résidente au premier accès (`xmem.rs`) ; le modèle de console ne la
+  plafonne pas (`--console series-s` ne change que ce que le titre demande). Il faut un grand fichier d'échange.
+- Les plus grosses parts de la couche : copies hôte des tampons du titre (aucun plafond côté processeur ;
+  `VICTORY_PORT_CONSTANTS=1` retire la copie du tas de constantes de 185 Mo), fenêtres de mémoire du titre (3,3 à
+  3,6 Go dans les runs cités ; plafonnées seulement par `VICTORY_WINDOW_BUDGET_MB`, non défini par défaut, et
+  seulement sous pression mémoire), instantanés (pool borné à 512 Mio), staging des textures (2,1 Go en fin d'un
+  ancien run), la bibliothèque de pipelines mappée (1,3 à 1,5 Go, adossée au fichier, libérée au repos).
+- Sur une carte de 8 Go, le débordement de VRAM part en mémoire système (6 Go de mémoire partagée vus sur une
+  RTX 5060 8 Go) : le profil `linux-nvidia` reprend les valeurs 8 Go mesurées du lanceur
+  (`VICTORY_CARD_BUFFERS_MB=512`, `VICTORY_TEXTURE_ROOM_PERCENT=85`).
+- À essayer le premier jour (non mesuré) : `VICTORY_WINDOW_BUDGET_MB=1536`, `VICTORY_SNAPSHOT_POOL=64`,
+  `VICTORY_DSTORAGE_STAGING_MB=128`. `VICTORY_LIST_POOL_MB`, `VICTORY_STAGING_POOL_MB`, `VICTORY_VRAM_IDLE_MS` et
+  `VICTORY_TEXTURE_MAX_SIZE`, cités par d'anciens docs et préréglages, ne sont pas lus par ce code.
+
 ## À mesurer d'abord (build diagnostics)
 
 1. Exceptions des instructions propres à la console : la ligne `a console CPU instruction this CPU lacks` et les

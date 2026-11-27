@@ -59,6 +59,25 @@ VIctory's shader tests on the card (`victory-shader` lib, Wine, `--test-threads=
 `stub_pipeline_is_created` expects the runtime to refuse a DXIL container with a wrong digest, which vkd3d-proton
 does not check. Mesh tests skip (no mesh shaders).
 
+## RAM at 16 GB (read from the code, not measured)
+
+- VIctory's "limited host" mode is already on for any PC with 32 GB or less (`residency::limited_host_ram`):
+  the measured 20-25 GB were taken with it.
+- Title memory is committed when mapped and resident when touched (`xmem.rs`); the console model does not cap
+  it (`--console series-s` only changes what the title itself asks for). A large paging file is needed.
+- The layer's own biggest shares: host copies of title buffers (no CPU-side cap; `VICTORY_PORT_CONSTANTS=1`
+  removes the 185 MB constants heap's copy), windows of title memory (3.3-3.6 GB in cited runs; capped only by
+  `VICTORY_WINDOW_BUDGET_MB`, unset by default, and only under memory pressure), snapshots (pool bounded at
+  512 MiB), texture staging (2.1 GB at the end of an older run), the memory-mapped pipeline library (1.3-1.5 GB,
+  file-backed, trimmed when idle).
+- On an 8 GB card, VRAM overflow lands in RAM (6 GB of shared memory seen on an RTX 5060 8 GB): the
+  `linux-nvidia` profile takes the launcher's measured 8 GB values (`VICTORY_CARD_BUFFERS_MB=512`,
+  `VICTORY_TEXTURE_ROOM_PERCENT=85`).
+- To try on day one (unmeasured): `VICTORY_WINDOW_BUDGET_MB=1536`, `VICTORY_SNAPSHOT_POOL=64`,
+  `VICTORY_DSTORAGE_STAGING_MB=128`. `VICTORY_LIST_POOL_MB`, `VICTORY_STAGING_POOL_MB`,
+  `VICTORY_VRAM_IDLE_MS` and `VICTORY_TEXTURE_MAX_SIZE`, named in older docs and presets, are not read by this
+  code.
+
 ## What to measure first (diagnostics build)
 
 1. Exceptions from console-only instructions: the log line `a console CPU instruction this CPU lacks` and the

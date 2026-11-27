@@ -113,9 +113,13 @@ VICTORY_PIPELINE_WAIT_MS = "50"
 VICTORY_TEXTURE_BUDGET_MB = "4096"
 VICTORY_TEXTURE_NO_WAIT = "1"
 VICTORY_CARD_BUFFERS_MIN_MB = "1"
-VICTORY_CARD_BUFFERS_MB = "1024"
+# The launcher's 8 GB preset (measured on an RTX 5060 8 GB).
+VICTORY_CARD_BUFFERS_MB = "512"
+VICTORY_TEXTURE_ROOM_PERCENT = "85"
 VKD3D_CONFIG = "descriptor_heap"
 DXVK_CONFIG = "dxgi.hideNvidiaGpu = False"
+# The stand-in for the traced indirect light (as windows-nvidia): rooms are black without it.
+VICTORY_AMBIENT = "0.8"
 
 # ---------------------------------------------------------------------------------------------
 # Fallbacks: VIctory's own defaults (empty set), nothing measured with these hosts.

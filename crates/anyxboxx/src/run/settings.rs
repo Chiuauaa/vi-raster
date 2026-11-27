@@ -145,9 +145,14 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_BUDGET_MB", "4096"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
-    ("VICTORY_CARD_BUFFERS_MB", "1024"),
+    // The launcher's 8 GB preset (measured on an RTX 5060 8 GB: crates/anyxboxx-launcher/src/options.rs).
+    ("VICTORY_CARD_BUFFERS_MB", "512"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "85"),
     ("VKD3D_CONFIG", "descriptor_heap"),
     ("DXVK_CONFIG", "dxgi.hideNvidiaGpu = False"),
+    // The stand-in for the traced indirect light, as in `TUNED`: with the ray-tracing structure builder off
+    // (VIctory's default) rooms are otherwise black where no lamp or sun reaches.
+    ("VICTORY_AMBIENT", "0.8"),
 ];
 
 /// Picture first (`--quality`): applied after the tuned set, before `--override`.
