@@ -6420,7 +6420,7 @@ mod tests {
             set.put(slot);
         }
         assert_eq!(set.all(u64::MAX), [0, 63, 64, 130, 199]);
-        assert_eq!(set.part::<2>(0), [0, 64, 130]);
+        assert_eq!(set.part_of(0, 2), [0, 64, 130]);
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
         assert_eq!(set.take(), [0, 63, 130, 199]);
         assert!(set.take().is_empty());
@@ -6435,9 +6435,9 @@ mod tests {
         }
         for part in 0..16 {
             let expected: Vec<_> = live.iter().copied().filter(|slot| slot % 16 == part).collect();
-            assert_eq!(set.part::<16>(part), expected);
+            assert_eq!(set.part_of(part, 16), expected);
         }
-        assert!(set.part::<16>(16).is_empty());
+        assert!(set.part_of(16, 16).is_empty());
         assert_eq!(set.take(), live);
     }
 
