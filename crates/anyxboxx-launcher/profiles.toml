@@ -109,13 +109,16 @@ VICTORY_SHADER_LOOP_LIMIT = "256"
 VICTORY_LATE_WAIT = "0"
 VICTORY_WIDE_BACK = "0"
 VICTORY_PIPELINE_WAIT_MS = "50"
-# Texture budget for an 8 GB card.
-VICTORY_TEXTURE_BUDGET_MB = "4096"
+# No fixed VICTORY_TEXTURE_BUDGET_MB: it replaces the check against the card's budget, and with the render
+# targets a fixed 4 GB would overfill an 8 GB card (spill into RAM costs more over PCIe 3.0).
 VICTORY_TEXTURE_NO_WAIT = "1"
 VICTORY_CARD_BUFFERS_MIN_MB = "1"
-# The launcher's 8 GB preset (measured on an RTX 5060 8 GB).
+# The launcher's 8 GB preset (RTX 5060 8 GB, PCIe 5.0) with textures stopping at 80 % instead of 85.
 VICTORY_CARD_BUFFERS_MB = "512"
-VICTORY_TEXTURE_ROOM_PERCENT = "85"
+VICTORY_TEXTURE_ROOM_PERCENT = "80"
+# 16 GB of RAM: idle window copies capped under memory pressure, fewer spare snapshots. Unmeasured.
+VICTORY_WINDOW_BUDGET_MB = "1024"
+VICTORY_SNAPSHOT_POOL = "64"
 VKD3D_CONFIG = "descriptor_heap"
 DXVK_CONFIG = "dxgi.hideNvidiaGpu = False"
 # The stand-in for the traced indirect light (as windows-nvidia): rooms are black without it.

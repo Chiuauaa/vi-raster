@@ -133,7 +133,7 @@ pub const LINUX_AMD: &[(&str, &str)] = &[
     ("VKD3D_CONFIG", "descriptor_heap"),
 ];
 
-/// Linux (Proton) + NVIDIA set: [`LINUX_AMD`]'s Proton values, sized for an 8 GB card, plus DXVK's
+/// Linux (Proton) + NVIDIA set: [`LINUX_AMD`]'s Proton values, sized for an 8 GB card on PCIe 3.0, plus DXVK's
 /// `dxgi.hideNvidiaGpu = False`: by default DXVK reports an NVIDIA card as an AMD one (measured on a GTX 1070:
 /// vendor 0x1002, device 0x73df), and VIctory picks vendor-specific paths by the adapter it is told about.
 /// Not measured in the game. Kept in sync with `crates/anyxboxx-launcher/profiles.toml` (`linux-nvidia`).
@@ -142,12 +142,20 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
     ("VICTORY_LATE_WAIT", "0"),
     ("VICTORY_WIDE_BACK", "0"),
     ("VICTORY_PIPELINE_WAIT_MS", "50"),
-    ("VICTORY_TEXTURE_BUDGET_MB", "4096"),
+    // No VICTORY_TEXTURE_BUDGET_MB: a fixed texture limit replaces the check against the card's budget
+    // (victory-gpu resource.rs `room`), and with the render targets (2.3-3.1 GB measured after the first world
+    // frame, `targets_room_kept`) a fixed 4 GB would overfill an 8 GB card. Card memory past the budget moves
+    // into the PC's, which over PCIe 3.0 costs more than on the cards the presets were measured on.
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
-    // The launcher's 8 GB preset (measured on an RTX 5060 8 GB: crates/anyxboxx-launcher/src/options.rs).
+    // The launcher's 8 GB preset is 512 MB of buffer copies and 85 % (measured on an RTX 5060 8 GB, PCIe 5.0:
+    // crates/anyxboxx-launcher/src/options.rs); textures stop at 80 % here for PCIe 3.0. Unmeasured.
     ("VICTORY_CARD_BUFFERS_MB", "512"),
-    ("VICTORY_TEXTURE_ROOM_PERCENT", "85"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
+    // Host RAM (16 GB): idle copies of title-memory windows capped once the process is under memory pressure
+    // (shadow.rs `window_budget`, Watch/High bands only), spare snapshot buffers fewer. Unmeasured.
+    ("VICTORY_WINDOW_BUDGET_MB", "1024"),
+    ("VICTORY_SNAPSHOT_POOL", "64"),
     ("VKD3D_CONFIG", "descriptor_heap"),
     ("DXVK_CONFIG", "dxgi.hideNvidiaGpu = False"),
     // The stand-in for the traced indirect light, as in `TUNED`: with the ray-tracing structure builder off

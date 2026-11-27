@@ -448,3 +448,10 @@ fn linux_nvidia_profile_shows_the_card_as_nvidia_and_sets_the_proton_values() {
     assert_eq!(value(&env, "DXVK_CONFIG"), Some(OsString::from("dxgi.hideNvidiaGpu = False")));
     assert_eq!(value(&env, "VICTORY_THIN"), None, "not the Windows tuned set");
 }
+
+#[test]
+fn linux_nvidia_keeps_ray_tracing_off_and_the_texture_check_on_the_cards_budget() {
+    for key in ["VICTORY_BVH_BUILDER", "VICTORY_RT_RESOLVE", "VICTORY_ACTIVATE_RAYS", "VICTORY_TEXTURE_BUDGET_MB"] {
+        assert!(LINUX_NVIDIA.iter().all(|(k, _)| *k != key), "{key} must stay unset");
+    }
+}
