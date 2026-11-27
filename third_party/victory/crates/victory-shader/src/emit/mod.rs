@@ -95,6 +95,9 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+mod mesh_fallback;
+#[cfg(all(test, windows))]
+mod mesh_fallback_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -120,6 +123,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
+pub use mesh_fallback::{MeshFallback, MeshLayout, SLOT_MESH_OUT, emit_mesh_compute, mesh_fallback_vs, translate_mesh_compute};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -1803,7 +1807,7 @@ mod tests {
 
     /// A pixel shader writing a constant colour.
     #[cfg(windows)]
-    fn constant_color() -> Vec<u8> {
+    pub(super) fn constant_color() -> Vec<u8> {
         let mut s = Shader::new(true);
         s.outputs.push(SigElement {
             name: "SV_Target".into(),
@@ -1935,6 +1939,65 @@ mod tests {
         let _one = super::valu_tests::ONE_AT_A_TIME
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let ps = quad_difference_ps();
+        let ms = triangle_mesh_to(TRIANGLE, 1.3).unwrap();
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            if !host.mesh_shaders() {
+                eprintln!("no mesh shaders on the {label} device; skipped");
+                continue;
+            }
+            let Ok(root) = host.root_signature_for(&[
+                (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+            ]) else {
+                continue;
+            };
+            let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                eprintln!("no mesh pipeline on {label}; skipped");
+                continue;
+            };
+            let texels = host
+                .draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (16, 16),
+                        mesh_groups: 1,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+            check_quad_differences(label, &texels);
+        }
+    }
+
+    /// The lit texels of a draw with [`quad_difference_ps`] (20 to 240 of
+    /// 16 x 16) hold the differences across their quads.
+    #[cfg(windows)]
+    pub(super) fn check_quad_differences(label: &str, texels: &[[f32; 4]]) {
+        let lit: Vec<(usize, &[f32; 4])> = texels.iter().enumerate().filter(|t| t.1[2] != 0.0).collect();
+        assert!((20..240).contains(&lit.len()), "{label}: {} texels lit", lit.len());
+        let bad: Vec<_> = lit
+            .iter()
+            .filter(|(n, t)| {
+                let x = if n % 2 == 0 { 1.0 } else { -1.0 };
+                let y = if n / 16 % 2 == 0 { 1.0 } else { -1.0 };
+                (t[0], t[1]) != (x, y)
+            })
+            .collect();
+        assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
+    }
+
+    /// The pixel program of [`quad_neighbours_at_a_triangles_edge_are_read`].
+    #[cfg(windows)]
+    pub(super) fn quad_difference_ps() -> HostShader {
         // v2, v3: position x, y (input address: POS_X and POS_Y after the
         // two perspective barycentrics).
         let swizzle = |dst: u32, src: u32, pattern: u32| {
@@ -1995,67 +2058,37 @@ mod tests {
             let mut v = super::validator::Validator::load(Some(&path)).unwrap();
             v.validate(&mut ps.dxil.clone()).unwrap();
         }
-        let ms = triangle_mesh_to(TRIANGLE, 1.3).unwrap();
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let Ok(host) = Host::new(warp) else {
-                continue;
-            };
-            let Ok(root) = host.root_signature_for(&[
-                (&ms, D3D12_SHADER_VISIBILITY_MESH),
-                (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
-            ]) else {
-                continue;
-            };
-            let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
-                eprintln!("no mesh pipeline on {label}; skipped");
-                continue;
-            };
-            let texels = host
-                .draw(
-                    &root,
-                    &pso,
-                    &Draw {
-                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
-                        textures: &[],
-                        samplers: &[],
-                        vertices: &[],
-                        stride: 0,
-                        size: (16, 16),
-                        mesh_groups: 1,
-                    },
-                )
-                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
-            let lit: Vec<(usize, &[f32; 4])> = texels.iter().enumerate().filter(|t| t.1[2] != 0.0).collect();
-            assert!((20..240).contains(&lit.len()), "{label}: {} texels lit", lit.len());
-            let bad: Vec<_> = lit
-                .iter()
-                .filter(|(n, t)| {
-                    let x = if n % 2 == 0 { 1.0 } else { -1.0 };
-                    let y = if n / 16 % 2 == 0 { 1.0 } else { -1.0 };
-                    (t[0], t[1]) != (x, y)
-                })
-                .collect();
-            assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
-        }
+        ps
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
-    const TRIANGLE: u32 = 1 << 10 | 2 << 20;
+    pub(super) const TRIANGLE: u32 = 1 << 10 | 2 << 20;
     /// The edge flags of the three corners (bits 9, 19 and 29).
-    const EDGE_FLAGS: u32 = 1 << 9 | 1 << 19 | 1 << 29;
+    pub(super) const EDGE_FLAGS: u32 = 1 << 9 | 1 << 19 | 1 << 29;
     /// The culling bit.
-    const CULL: u32 = 1 << 31;
+    pub(super) const CULL: u32 = 1 << 31;
 
     /// A one-wave (32-lane) triangle mesh program whose lanes all export
     /// primitive `prim` and, as vertex `lane`, the position
     /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1, 0.5, 1): triangle (0, 1, 2)
     /// covers the whole target.
-    fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
+    pub(super) fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
         triangle_mesh_to(prim, 4.0)
     }
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        let (bytes, native) = triangle_mesh_program(prim, reach);
+        let c = Container::parse(&bytes)?;
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    /// The container and program of [`triangle_mesh_to`].
+    pub(super) fn triangle_mesh_program(prim: u32, reach: f32) -> (Vec<u8>, NativeProgram) {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let words = [
@@ -2111,13 +2144,7 @@ mod tests {
             half: false,
         };
         let osg1 = container::signature(&[position], false);
-        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
-        let c = Container::parse(&bytes)?;
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
-        let st = structure::structure(&p)?;
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-        let io = io::raise(&p, &native)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        (crate::dxbc::build(&[(FourCC::OSG1, &osg1)]), native)
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above

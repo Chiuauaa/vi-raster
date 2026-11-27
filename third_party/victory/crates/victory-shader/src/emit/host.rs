@@ -210,6 +210,22 @@ impl Host {
         }
     }
 
+    /// Whether the device has mesh shaders (D3D12 mesh shader tier 1). A
+    /// mesh pipeline on one without them is undefined: vkd3d-proton on a
+    /// GTX 1070 crashed in its creation.
+    pub fn mesh_shaders(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: the query writes the structure of the given size.
+        let queried = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        queried.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+    }
+
     /// The name of the adapter that actually created the device.
     pub fn adapter_name(&self) -> Option<String> {
         let desc = adapter_desc(&self.device).ok()?;
@@ -760,6 +776,39 @@ pub struct Draw<'a> {
     pub mesh_groups: u32,
 }
 
+/// A mesh draw through the mesh fallback ([`super::MeshFallback`]) for
+/// [`Host::draw_mesh_fallback`]: the compute pipeline and its arguments.
+#[cfg(test)]
+pub struct Fallback<'a> {
+    pub root: &'a ID3D12RootSignature,
+    pub pso: &'a ID3D12PipelineState,
+    /// Root arguments of the compute pipeline.
+    pub roots: Vec<(u32, Root)>,
+    /// Root parameter of `u<SLOT_MESH_OUT>` in the compute root signature.
+    pub out_param: u32,
+    /// Root parameter of `t<SLOT_MESH_OUT>` in the graphics one.
+    pub srv_param: u32,
+    pub groups: u32,
+    pub layout: &'a super::MeshLayout,
+}
+
+/// The root parameter [`Host::root_signature_for`] gives the root view of
+/// `slot` and `kind` (0 CBV, 1 SRV, 2 UAV) for these stages.
+pub fn root_view_param(stages: &[&HostShader], slot: u8, kind: u8) -> Option<u32> {
+    let mut views: Vec<(u8, u8)> = stages
+        .iter()
+        .flat_map(|s| {
+            let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
+            let srvs = s.root_srvs.iter().map(|&r| (r, 1));
+            cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
+        })
+        .collect();
+    views.sort_unstable();
+    views.dedup();
+    let n = views.iter().position(|&v| v == (slot, kind))?;
+    Some((stages.len() + n) as u32)
+}
+
 #[cfg(test)]
 impl Host {
     /// Draws one triangle into an RGBA32F target and returns its texels.
@@ -768,6 +817,29 @@ impl Host {
         root: &ID3D12RootSignature,
         pso: &ID3D12PipelineState,
         d: &Draw,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_with(root, pso, d, None)
+    }
+
+    /// A mesh draw through the fallback: the compute pipeline of `f` over
+    /// `f.groups` groups, then the pipeline `pso` of the fallback's vertex
+    /// shader drawing what it wrote.
+    pub fn draw_mesh_fallback(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        f: &Fallback,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_with(root, pso, d, Some(f))
+    }
+
+    fn draw_with(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        fallback: Option<&Fallback>,
     ) -> Result<Vec<[f32; 4]>, String> {
         let dev = &self.device;
         let (w, h) = d.size;
@@ -960,7 +1032,57 @@ impl Host {
                 Some(vb)
             };
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(sampler_heap.clone())]);
+            let mesh_out = match fallback {
+                Some(f) => {
+                    let bytes = u64::from(f.groups) * u64::from(f.layout.group_bytes());
+                    let mut desc = buf_desc(bytes.max(16));
+                    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    let out = make(
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        &desc,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                    )?;
+                    list.SetPipelineState(f.pso);
+                    list.SetComputeRootSignature(f.root);
+                    for (param, arg) in &f.roots {
+                        match arg {
+                            Root::Constants(data) => list.SetComputeRoot32BitConstants(
+                                *param,
+                                data.len() as u32,
+                                data.as_ptr().cast(),
+                                0,
+                            ),
+                            _ => return Err("only root constants in a mesh fallback's compute pass".into()),
+                        }
+                    }
+                    list.SetComputeRootUnorderedAccessView(f.out_param, out.GetGPUVirtualAddress());
+                    list.Dispatch(f.groups, 1, 1);
+                    list.ResourceBarrier(&[
+                        D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::transmute_copy(&out),
+                                }),
+                            },
+                        },
+                        transition(
+                            &out,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        ),
+                    ]);
+                    list.SetPipelineState(pso);
+                    Some(out)
+                }
+                None => None,
+            };
             list.SetGraphicsRootSignature(root);
+            if let (Some(f), Some(out)) = (fallback, &mesh_out) {
+                list.SetGraphicsRootShaderResourceView(f.srv_param, out.GetGPUVirtualAddress());
+            }
             for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => list.SetGraphicsRoot32BitConstants(
@@ -1005,7 +1127,9 @@ impl Host {
                     }]),
                 );
             }
-            if d.mesh_groups > 0 {
+            if let Some(f) = fallback {
+                list.DrawInstanced(f.groups * f.layout.vertices_per_group(), 1, 0, 0);
+            } else if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {
@@ -1075,6 +1199,7 @@ impl Host {
             }
             readback.Unmap(0, None);
             drop(keep);
+            drop(mesh_out);
             Ok(out)
         }
     }
