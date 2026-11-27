@@ -244,6 +244,17 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 /// protection for the page's own.
 static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Places [`patch`] replaced. A thread that faulted on the old instruction before another
+/// thread's patch landed finds the new bytes when it looks (seen on an i3-8100 on 2026-11-27: an
+/// `insertq` replaced by `e9 .. 90`, the second thread's exception went unhandled and the title
+/// stopped): it is sent back to run them.
+static PATCHED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether [`patch`] replaced the instruction at `at`.
+fn patched_at(at: usize) -> bool {
+    PATCHED.lock().map(|p| p.contains(&at)).unwrap_or(false)
+}
+
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
 /// cannot be written).
@@ -287,6 +298,12 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         };
         VirtualProtect(word.cast(), 16, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+        if done
+            && let Ok(mut patched) = PATCHED.lock()
+            && !patched.contains(&at)
+        {
+            patched.push(at);
+        }
         done
     }
 }
@@ -448,7 +465,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Patched by another thread since this one faulted: run the new bytes.
+        return if patched_at(rip) { -1 } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
