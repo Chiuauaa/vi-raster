@@ -25,7 +25,8 @@ victory-pe.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # GetLocalTime: the local-time stamp of the jour-j report folder, as Python's time.strftime.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+# GetSystemMetrics: the monitor size `run` fits the title's output to (display.rs).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true

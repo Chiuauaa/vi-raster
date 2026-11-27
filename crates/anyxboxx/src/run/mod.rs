@@ -3,6 +3,7 @@
 //! same build, same environment (`tests/fixtures/lancer_victory_neptune.ps1` is the golden copy),
 //! same exit code. On Vice-Tay, warm and precompile share a pipeline-cache warm.
 
+mod display;
 mod settings;
 mod steps;
 
@@ -183,7 +184,14 @@ pub fn run(args: &RunArgs, repo: Option<&Path>) -> Result<i32, RunError> {
         (None, Some(repo)) => Victory::locate(repo, args.uses_diag())?,
         (None, None) => return Err(RunError::NoRepo),
     };
-    let env = environment(args)?;
+    let mut env = environment(args)?;
+    let screen = display::screen_size();
+    if let Some((w, h)) =
+        display::fit_output(&mut env, screen, |name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    {
+        let (sw, sh) = screen.unwrap_or_default();
+        eprintln!("anyxboxx: title output {w}x{h} (monitor {sw}x{sh}); --override VICTORY_OUTPUT=<mode> to change it");
+    }
     game_exe(&args.game_dir)?;
     if args.warm {
         warm_archives(&args.game_dir)?;

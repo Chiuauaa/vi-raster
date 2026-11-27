@@ -508,3 +508,36 @@ fn linux_nvidia_keeps_ray_tracing_off_and_the_texture_check_on_the_cards_budget(
         assert!(LINUX_NVIDIA.iter().all(|(k, _)| *k != key), "{key} must stay unset");
     }
 }
+
+#[test]
+fn output_fits_the_largest_title_mode_inside_the_monitor() {
+    use super::display::best_mode;
+    assert_eq!(best_mode((1280, 720)), (1280, 720));
+    assert_eq!(best_mode((1366, 768)), (1280, 720));
+    assert_eq!(best_mode((1920, 1080)), (1920, 1080));
+    assert_eq!(best_mode((2560, 1080)), (1920, 1080));
+    assert_eq!(best_mode((3840, 2160)), (3840, 2160));
+    assert_eq!(best_mode((1024, 768)), (1280, 720));
+}
+
+#[test]
+fn output_is_fitted_only_when_nothing_asks_for_one() {
+    use super::display::{DISPLAY_MODE, OUTPUT, fit_output};
+    let nothing = |_: &str| false;
+    let mut env = Vec::new();
+    assert_eq!(fit_output(&mut env, Some((1280, 720)), nothing), Some((1280, 720)));
+    let names: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.to_str().unwrap())).collect();
+    assert_eq!(names, [(OUTPUT, "1280x720"), (DISPLAY_MODE, "1280x720")]);
+
+    let mut asked = vec![(OUTPUT.to_string(), std::ffi::OsString::from("1920x1080"))];
+    assert_eq!(fit_output(&mut asked, Some((1280, 720)), nothing), None);
+    assert_eq!(asked.len(), 1);
+
+    let mut inherited = Vec::new();
+    assert_eq!(fit_output(&mut inherited, Some((1280, 720)), |n| n == DISPLAY_MODE), None);
+    assert!(inherited.is_empty());
+
+    let mut unknown = Vec::new();
+    assert_eq!(fit_output(&mut unknown, None, nothing), None);
+    assert!(unknown.is_empty());
+}
