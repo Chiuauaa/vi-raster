@@ -376,7 +376,7 @@ fn pool_sizes_shrink_below_8_logical_cpus() {
             ("VICTORY_THIN_THREADS", "3"),
             ("VICTORY_UNDER_THREADS", "2"),
             ("VICTORY_LAND_THREADS", "2"),
-            ("VICTORY_PIPELINE_WORKERS", "1"),
+            ("VICTORY_PIPELINE_WORKERS", "3"),
         ][..],
     );
     for cpus in [1, 4, 6, 7] {

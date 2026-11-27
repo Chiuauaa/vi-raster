@@ -85,12 +85,15 @@ pub const SMALL_CPU_THRESHOLD: usize = 8;
 /// The smaller pools, for CPUs with fewer than [`SMALL_CPU_THRESHOLD`] logical CPUs (a 4-core, 4-thread desktop
 /// CPU such as a Core i3-8100). `TUNED`'s 8/6/4 pools plus 3 pipeline workers are 21 busy threads of ours beside the
 /// title's own; on 4 logical CPUs they take turns with the title's main and render threads. Sized as the 8-core set
-/// scaled to the CPU, never under one thread per pool. Not measured yet (no such machine has run the game).
+/// scaled to the CPU, never under one thread per pool. Pipeline workers stay at `TUNED`'s 3: they only run while
+/// pipelines are being made, and with one worker an i3-8100's first run into the world (2026-11-27) dropped about
+/// 2,100 to 2,450 draws a frame as "being made" for many minutes (pipelines took 1.4 to 5 s each on the one worker,
+/// the world stayed black). Observed from the VIctory log; the other pools are not measured yet.
 const SMALL_POOLS: &[(&str, &str)] = &[
     ("VICTORY_THIN_THREADS", "3"),
     ("VICTORY_UNDER_THREADS", "2"),
     ("VICTORY_LAND_THREADS", "2"),
-    ("VICTORY_PIPELINE_WORKERS", "1"),
+    ("VICTORY_PIPELINE_WORKERS", "3"),
 ];
 
 /// The worker-pool sizes to apply over `TUNED` for a CPU with `logical_cpus` logical CPUs, or `None` to keep the

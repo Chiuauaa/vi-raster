@@ -289,7 +289,7 @@ mod tests {
         let nvidia = profile("windows-nvidia");
         let four = build_env_with_cpus(dir.path(), &nvidia, &[], None, 4).expect("env");
         assert_eq!(pools(&four), some(["3", "2", "2"]));
-        assert_eq!(value(&four, "VICTORY_PIPELINE_WORKERS").as_deref(), Some("1"));
+        assert_eq!(value(&four, "VICTORY_PIPELINE_WORKERS").as_deref(), Some("3"));
         let eight = build_env_with_cpus(dir.path(), &nvidia, &[], None, 8).expect("env");
         assert_eq!(pools(&eight), some(["8", "6", "4"]));
     }
