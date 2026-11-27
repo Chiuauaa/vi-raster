@@ -49,8 +49,16 @@ anyxboxx run --game-dir <votre paquet> --console series-s `
 - `VICTORY_PORT_CONSTANTS=1` : le tas de constantes de 185 Mo du titre ouvert en place (plus d'envoi de 17 Mo par
   image, plus des ~6 000 remplissages de constantes par image côté processeur). Désactivé par défaut en amont :
   vérifier le journal et l'image.
-- Les dessins par mesh shader (dont la végétation) sont abandonnés sur Pascal : l'image tourne quand même (comptés
-  dans `DROPPED`).
+- Les dessins par mesh shader (dont la végétation) passent par le repli mesh sur Pascal (`VICTORY_MESH_FALLBACK`,
+  actif par défaut quand l'hôte n'a pas de mesh shaders ; `0` les abandonne comme avant, comptés dans `DROPPED`).
+  Chaque programme mesh tourne aussi comme compute shader qui écrit ses sommets et primitives dans un tampon par
+  liste, dessiné par un vertex shader de passage avec le pixel shader et l'état du titre. Les exécutions mesh
+  indirectes lisent leurs nombres de groupes sur le GPU : une petite passe change les enregistrements bornés en un
+  dispatch indirect (le plus grand nombre) et un dessin indirect par enregistrement. Le tampon est plafonné par
+  `VICTORY_MESH_FALLBACK_MB` (64 Mio par défaut, par liste de commandes) : les groupes d'un dispatch au-delà de ce
+  qui tient sont coupés, et une exécution indirecte prend toujours un tampon de la taille du plafond. Testé sur la
+  GTX 1070 avec des programmes de test seulement, pas encore dans le jeu. `DispatchMeshX` avec arguments indirects
+  reste abandonné, comme sur les cartes à mesh shaders.
 
 ## La GTX 1070 sous vkd3d-proton (mesuré)
 
@@ -102,7 +110,6 @@ vkd3d-proton ne vérifie pas. Les tests mesh sont sautés (pas de mesh shaders).
    toute façon `console_decode.rs`, écrit d'après les encodages publics. Le code de XCL peut désormais être
    porté : sa mémoire unifiée sans copie (`crates/xcl/src/gpu/uma.rs`), son décodeur XMA2 et son émetteur DXIL
    direct.
-3. Mesh shaders sur Pascal : traduire les programmes mesh du titre en compute qui écrit des tampons de sommets et
-   de primitives, dessinés par un vertex shader de passage (la voie n exporte le sommet n et la primitive n, la
-   disposition est donc directe).
+3. Mesh shaders sur Pascal : le repli ci-dessus est en place ; le mesurer dans le jeu (nombres de dessins, temps
+   d'image, coupes du plafond dans le journal) et comparer son image à celle d'une carte à mesh shaders.
 4. Mémoire : plafonner les caches de shaders/pipelines et les tampons carte de la couche pour 16 Go.

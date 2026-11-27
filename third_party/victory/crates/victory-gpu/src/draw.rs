@@ -532,6 +532,9 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// [`State::bind`] puts the bindings on the compute side while it reads
+    /// the title's graphics root arguments: the mesh fallback's compute pass.
+    fallback_compute: bool,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
@@ -1638,6 +1641,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // Where the bindings go: the title's compute or graphics side, or the
+        // compute side for a mesh stage run as the mesh fallback's compute pass.
+        let host_compute = compute || self.fallback_compute;
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -1703,16 +1709,16 @@ impl State {
         };
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        if self.host_roots[usize::from(host_compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
-                if compute {
+                if host_compute {
                     l.SetComputeRootSignature(&p.root);
                 } else {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[usize::from(host_compute)] = root;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -1792,7 +1798,7 @@ impl State {
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
-                    if compute {
+                    if host_compute {
                         l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
                     } else {
                         l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
@@ -1807,7 +1813,7 @@ impl State {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
-                                if compute {
+                                if host_compute {
                                     l.SetComputeRootShaderResourceView(param, m.directory);
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
@@ -1823,7 +1829,7 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
-                                if compute {
+                                if host_compute {
                                     l.SetComputeRootShaderResourceView(param, gpu);
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
@@ -1841,7 +1847,7 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
-                                if compute {
+                                if host_compute {
                                     l.SetComputeRootShaderResourceView(param, gpu);
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
@@ -1856,7 +1862,7 @@ impl State {
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                        if tabled && !self.root_srv_table(list, None, param, host_compute, false) {
                             return false;
                         }
                         continue;
@@ -1868,7 +1874,7 @@ impl State {
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
                     if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                        if !self.root_srv_table(list, Some(address), param, host_compute, biased) {
                             return false;
                         }
                         continue;
@@ -1887,7 +1893,7 @@ impl State {
                     }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
-                        match (compute, srv) {
+                        match (host_compute, srv) {
                             (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
                             (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
                             (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
@@ -1903,7 +1909,7 @@ impl State {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
-                            if compute {
+                            if host_compute {
                                 l.SetComputeRootUnorderedAccessView(param, m.faults);
                             } else {
                                 l.SetGraphicsRootUnorderedAccessView(param, m.faults);
@@ -1919,7 +1925,7 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, host_compute, writes) {
                     return false;
                 }
             }
@@ -3644,12 +3650,220 @@ impl State {
         }
     }
 
+    /// A UAV barrier on `resource`.
+    fn uav_barrier_on(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    // SAFETY: a borrowed pointer; the barrier never releases it.
+                    pResource: unsafe { std::mem::transmute_copy(resource) },
+                }),
+            },
+        }
+    }
+
+    /// A mesh dispatch of `groups` groups through the mesh fallback
+    /// (`crate::pipeline::mesh_fallback`) of `p`. Groups past the output
+    /// buffer's cap ([`crate::pipeline::mesh_fallback::Fallback::cap`]) are
+    /// cut. False if it cannot run.
+    fn mesh_fallback(&mut self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
+        let Some(f) = p.fallback.as_deref() else {
+            return false;
+        };
+        let cap = f.cap();
+        if groups > cap {
+            once!(groups, cap, "a mesh dispatch through the fallback of more groups than its buffer holds: cut");
+        }
+        let groups = groups.min(cap);
+        if groups == 0 {
+            return true;
+        }
+        let Some(out) = list.mesh_out(f.bytes(groups)) else {
+            once!("no mesh fallback output buffer: the draw is dropped");
+            return false;
+        };
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("mesh fallback {groups}"), false));
+        self.mesh_fallback_passes(list, p, &out, FallbackRun::Direct(groups))
+    }
+
+    /// An indirect mesh execution of `records` records `stride` bytes apart
+    /// through the mesh fallback of `p`: the clamped records at offset `at`
+    /// of `args`, the title's count (if any) at GPU address `count`. Its
+    /// plan (`crate::indirect::mesh_plan`) gives the compute pass the
+    /// largest group count and each record its draw. False if it cannot
+    /// run.
+    fn mesh_fallback_indirect(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (args, at): (&ID3D12Resource, u64),
+        count: Option<u64>,
+        (stride, records): (u32, u32),
+    ) -> bool {
+        use crate::indirect::mesh_plan;
+        let Some(f) = p.fallback.as_deref() else {
+            return false;
+        };
+        let cap = f.cap();
+        let spec = mesh_plan::Spec {
+            stride,
+            records,
+            cap,
+            vertices_per_group: f.layout.vertices_per_group(),
+        };
+        let Some(bytes) = spec.bytes() else {
+            once!(stride, records, "an indirect mesh execution the fallback cannot plan: dropped");
+            return false;
+        };
+        // (The group counts are not known here: room for the most it runs.)
+        let (Some(out), Some(plan)) = (list.mesh_out(f.bytes(cap)), list.mesh_plan(bytes)) else {
+            once!("no mesh fallback buffers: the draw is dropped");
+            return false;
+        };
+        list.keep(&plan);
+        if !mesh_plan::record(list, (args, at), count, &plan, spec) {
+            return false;
+        }
+        // The plan's pass replaced the compute root signature and pipeline.
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("mesh fallback indirect max {records}"), false));
+        let ran = self.mesh_fallback_passes(list, p, &out, FallbackRun::Planned(&plan, records));
+        // SAFETY: an open list; the plan is readable as arguments since its pass.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &plan,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COMMON,
+            )])
+        };
+        ran
+    }
+
+    /// The fallback's two passes into and from `out` (in the common state,
+    /// left so): the compute pass, with the mesh stage bound on the compute
+    /// side from the title's graphics root arguments, then the draw of what
+    /// it wrote with the pipeline `p`.
+    fn mesh_fallback_passes(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        out: &ID3D12Resource,
+        run: FallbackRun,
+    ) -> bool {
+        let Some(f) = p.fallback.as_deref() else {
+            return false;
+        };
+        self.fallback_compute = true;
+        let bound = self.bind(list, &f.compute, false);
+        self.fallback_compute = false;
+        if !bound {
+            return false;
+        }
+        let l = &list.list;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { out.GetGPUVirtualAddress() };
+        list.keep(out);
+        let signature = |kind, stride| host_signature(kind, stride);
+        // SAFETY: an open list with the compute pass bound; the buffers live
+        // while the list holds them.
+        unsafe {
+            l.ResourceBarrier(&[crate::host::transition(
+                out,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            l.SetComputeRootUnorderedAccessView(f.out_param, gpu);
+            match run {
+                FallbackRun::Direct(groups) => l.Dispatch(groups, 1, 1),
+                FallbackRun::Planned(plan, _) => {
+                    if let Some(s) = signature(DISPATCH_KIND, crate::indirect::mesh_plan::DISPATCH_STRIDE) {
+                        l.ExecuteIndirect(&s, 1, plan, 0, None, 0);
+                    }
+                }
+            }
+            l.ResourceBarrier(&[
+                Self::uav_barrier_on(out),
+                crate::host::transition(
+                    out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                ),
+            ]);
+        }
+        self.drew(
+            list,
+            Some(&f.compute),
+            #[cfg(feature = "diagnostics")]
+            "MeshFallbackCompute",
+        );
+        let back = || {
+            // SAFETY: an open list; `out` is a shader resource since the pass.
+            unsafe {
+                l.ResourceBarrier(&[crate::host::transition(
+                    out,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )])
+            }
+        };
+        if !self.prepare_for(list, false, true) {
+            back();
+            return false;
+        }
+        self.mesh_scissor(list, true);
+        // SAFETY: an open list with the draw bound; the buffers as above.
+        unsafe {
+            l.SetGraphicsRootShaderResourceView(f.srv_param, gpu);
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            match run {
+                FallbackRun::Direct(groups) => l.DrawInstanced(f.vertices(groups), 1, 0, 0),
+                FallbackRun::Planned(plan, records) => {
+                    if let Some(s) = signature(DRAW_KIND, crate::indirect::mesh_plan::DRAW_STRIDE) {
+                        l.ExecuteIndirect(&s, records, plan, crate::indirect::mesh_plan::DRAWS_AT, None, 0);
+                    }
+                }
+            }
+        }
+        back();
+        // The title's topology back for its next draws (mesh pipelines take
+        // none, so it may have set one before).
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        self.mesh_scissor(list, false);
+        self.drew(
+            list,
+            Some(p),
+            #[cfg(feature = "diagnostics")]
+            "MeshFallbackDraw",
+        );
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
+
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        let fallback = crate::pipeline::host_pipeline(self.pipeline as This).filter(|p| p.fallback.is_some());
+        if let Some(p) = fallback {
+            let ran = mesh_test() != 1 && mesh_kept(self.pipeline) && self.mesh_fallback(list, p, x);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -4580,6 +4794,19 @@ impl State {
                 (bounded, 0)
             }
         };
+        // Through the mesh fallback: its own passes over the clamped records.
+        if kind == MESH && p.fallback.is_some() {
+            let count_gpu = counter.as_ref().map(|(s, at)| {
+                // SAFETY: a live buffer.
+                unsafe { s.buffer.GetGPUVirtualAddress() + s.offset(*at) }
+            });
+            if !self.mesh_fallback_indirect(list, p, (&bounded, at), count_gpu, (stride, max)) {
+                why("mesh fallback could not run");
+                return false;
+            }
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -4678,6 +4905,18 @@ mod thread_tests {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
+/// How the mesh fallback's passes get their counts: a dispatch's groups, or
+/// a plan in GPU memory and its draw records (`crate::indirect::mesh_plan`).
+#[derive(Clone, Copy)]
+enum FallbackRun<'a> {
+    Direct(u32),
+    Planned(&'a ID3D12Resource, u32),
+}
+
+/// `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW` and `_DISPATCH`.
+const DRAW_KIND: u32 = 0;
+const DISPATCH_KIND: u32 = 2;
+
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());

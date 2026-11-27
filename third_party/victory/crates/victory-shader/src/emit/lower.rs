@@ -321,6 +321,9 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh fallback ([`with_mesh_compute`]): the output buffer's handle,
+    /// the byte offset of this group's record, and the layout.
+    mesh_out: Option<(V, V, super::mesh_fallback::MeshLayout)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -543,6 +546,31 @@ pub(super) fn needs_every_lane(what: &str) -> bool {
 /// (its "... where not every lane runs" refusals), which it forgets.
 pub(super) fn take_needs() -> Vec<usize> {
     NEEDS.take()
+}
+
+thread_local! {
+    /// See [`with_mesh_compute`].
+    static MESH_COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`take_mesh_layout`].
+    static MESH_LAYOUT: std::cell::RefCell<Option<super::mesh_fallback::MeshLayout>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with mesh programs lowered as the compute shader of the mesh
+/// fallback (`mesh_fallback.rs`): outputs go to the root UAV
+/// `u<SLOT_MESH_OUT>` instead of the mesh stage's.
+pub(super) fn with_mesh_compute<R>(f: impl FnOnce() -> R) -> R {
+    let was = MESH_COMPUTE.replace(true);
+    MESH_LAYOUT.take();
+    let r = f();
+    MESH_COMPUTE.set(was);
+    r
+}
+
+/// The output layout of the last mesh program lowered on this thread under
+/// [`with_mesh_compute`], which it forgets.
+pub(super) fn take_mesh_layout() -> Option<super::mesh_fallback::MeshLayout> {
+    MESH_LAYOUT.take()
 }
 
 fn need(block: usize) {
@@ -2177,6 +2205,7 @@ impl<'a> Lower<'a> {
             wave_base: None,
             wave_rank: None,
             flat: None,
+            mesh_out: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2917,6 +2946,15 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if let Some((_, _, layout)) = self.mesh_out.take() {
+            // The mesh fallback's compute shader: no mesh stage, no
+            // signatures.
+            self.s.mesh = None;
+            self.s.inputs.clear();
+            self.s.outputs.clear();
+            self.s.prims.clear();
+            MESH_LAYOUT.set(Some(layout));
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -5378,6 +5416,9 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when the outputs
         // do not fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+        if MESH_COMPUTE.get() {
+            return self.mesh_compute_prologue(mesh, threads);
+        }
         let (outputs, prims) = (&self.s.outputs, &self.s.prims);
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
@@ -5431,6 +5472,63 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// [`Lower::mesh_prologue`] for the mesh fallback's compute shader: no
+    /// counts to declare; the maxima come down to the lanes (lane n writes
+    /// vertex and primitive n alone), and each lane writes a culled
+    /// primitive (dword 0) into its slots of the group's record.
+    fn mesh_compute_prologue(&mut self, mut mesh: super::shader::Mesh, threads: u32) -> Result<(), Why> {
+        mesh.max_vertices = mesh.max_vertices.min(threads);
+        mesh.max_primitives = mesh.max_primitives.min(threads);
+        self.s.mesh = Some(mesh);
+        let layout = super::mesh_fallback::MeshLayout {
+            threads,
+            max_vertices: mesh.max_vertices,
+            max_primitives: mesh.max_primitives,
+            vertex: self.s.outputs.clone(),
+            primitive: self.s.prims.clone(),
+        };
+        let e = self.s.entry;
+        let handle = self.s.root_uav_handle(super::mesh_fallback::SLOT_MESH_OUT);
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let bytes = self.s.m.i32(layout.group_bytes());
+        let base = self.s.m.bin(e, Bin::Mul, group, bytes);
+        let primitives = mesh.max_primitives;
+        self.mesh_out = Some((handle, base, layout));
+        let flat = self.mesh_thread();
+        let z = self.s.m.i32(0);
+        if primitives > 0 {
+            let p = self.s.m.i32(primitives);
+            let guard = (threads > primitives).then(|| self.s.m.cmp(self.cur, pred::IULT, flat, p));
+            let at = self.begin_guarded(guard);
+            let k2 = self.s.m.i32(2);
+            let offset = self.s.m.bin(self.cur, Bin::Shl, flat, k2);
+            self.mesh_store(offset, &[z]);
+            self.end_guarded(at, &[]);
+        }
+        Ok(())
+    }
+
+    /// Mesh fallback: stores `values` (one to four dwords) at byte `offset`
+    /// of this group's record, in the current block.
+    fn mesh_store(&mut self, offset: V, values: &[V]) {
+        let (h, base) = {
+            let (h, base, _) = self.mesh_out.as_ref().expect("mesh fallback");
+            (*h, *base)
+        };
+        let c = self.cur;
+        let at = self.s.m.bin(c, Bin::Add, base, offset);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mut args = vec![h, at, iu];
+        args.extend(values);
+        args.resize(3 + 4, iu);
+        args.push(self.s.m.i8((1u8 << values.len()) - 1));
+        args.push(self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -13255,6 +13353,25 @@ impl<'a> Lower<'a> {
                 _ => (".i32", x),
             };
             let x = if target { self.nan_guard(x, true) } else { x };
+            if let Some((_, _, layout)) = &self.mesh_out {
+                // Mesh fallback: the dword at this element's place in the
+                // lane's vertex or primitive.
+                let (first, size, list) = if primitive {
+                    (layout.primitive_base(), layout.primitive_dwords(), &layout.primitive)
+                } else {
+                    (layout.vertex_base(), layout.vertex_dwords(), &layout.vertex)
+                };
+                let dword = super::mesh_fallback::MeshLayout::element_dword(list, id) + u32::from(col);
+                let c = self.cur;
+                let flat = self.mesh_thread();
+                let bytes = self.s.m.i32(4 * size);
+                let offset = self.s.m.bin(c, Bin::Mul, flat, bytes);
+                let rest = self.s.m.i32(first + 4 * dword);
+                let offset = self.s.m.bin(c, Bin::Add, offset, rest);
+                let x = if suffix == ".f32" { self.as_int(x) } else { x };
+                self.mesh_store(offset, &[x]);
+                continue;
+            }
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -13324,6 +13441,21 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if self.mesh_out.is_some() {
+            // The three indices in one dword (0: culled).
+            let mut packed = indices[0];
+            for (k, &i) in indices.iter().enumerate().skip(1) {
+                let shift = self.s.m.i32(10 * k as u32);
+                let i = self.s.m.bin(c, Bin::Shl, i, shift);
+                packed = self.s.m.bin(c, Bin::Or, packed, i);
+            }
+            let packed = self.s.m.select(c, culled, z, packed);
+            let k2 = self.s.m.i32(2);
+            let offset = self.s.m.bin(c, Bin::Shl, flat, k2);
+            self.mesh_store(offset, &[packed]);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let mut args = vec![flat];
         for i in indices {
