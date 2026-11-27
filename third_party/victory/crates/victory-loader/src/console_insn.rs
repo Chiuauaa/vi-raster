@@ -2,10 +2,11 @@
 //! code raises STATUS_ILLEGAL_INSTRUCTION on them (the title zeroes memory with a `clzero` loop at
 //! its first frames), and the vectored handler steps over them here.
 //!
-//! Ported from XCL (github.com/ivall/xcl, GPL-2.0-only): `insn.rs` (decoder, as
-//! `console_insn_decode.rs`, unchanged) and `eh.rs` `emulate_console_only`.
+//! The decoder is `console_decode.rs`, written from the public encodings. `emulate`'s steps were
+//! ported from XCL (github.com/ivall/xcl, GPL-2.0-only) `eh.rs` `emulate_console_only`, which a
+//! GPL-3.0-or-later program cannot carry: still to be rewritten (docs/low-end-pc.md).
 
-#[path = "console_insn_decode.rs"]
+#[path = "console_decode.rs"]
 mod decode;
 
 use decode::ConsoleOnly;

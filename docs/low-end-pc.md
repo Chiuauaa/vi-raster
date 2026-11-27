@@ -21,6 +21,7 @@ threads. Everything below cuts the layer's share; whether the title fits is meas
 | Disk mode for DirectStorage: disk-order (C-SCAN) start over 1,024 waiting reads per queue, at most 2 file reads at once, inflate/BCPack on every worker; `VICTORY_DSTORAGE_HDD=1` or Windows seek-penalty detection | `third_party/victory/crates/victory-hle/src/modules/dstorage.rs` | 7 unit tests; Python model on this machine's 5,400 rpm disk: 10.1 → 20.2 MB/s for random 48-512 KiB reads (measured) |
 | Worker pools 3/2/2 + 1 pipeline worker under 8 logical CPUs (was 8/6/4 + 3) | `crates/anyxboxx/src/run/settings.rs` | unit tests; not measured in the game |
 | `anyxboxx run --console series-s` passed on to `victory run` | `crates/anyxboxx/src/run/` | unit test |
+| Console-only instruction decoder rewritten from the Intel and AMD encodings (XCL's GPL-2.0-only copy removed); fixes a `clzero` loop taken from a `cmp` without rax, and loops behind segment prefixes | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 unit tests; same answers as the old decoder on 3 million generated inputs apart from those two fixes |
 
 ## Day-one settings to try (Windows first)
 
@@ -57,8 +58,10 @@ anyxboxx run --game-dir <your package> --console series-s `
 
 1. Patch the remaining console-only instructions at their first fault (`rdpru` → `rdtsc; nop`; SSE4a immediate
    forms through a stub), after step 1 above says they are hot.
-2. Rewrite `victory-loader/src/console_insn_decode.rs`: it is a copy of XCL's `insn.rs`, GPL-2.0-only, which a
-   GPL-3.0-or-later program cannot include (AGENTS.md rule 10).
+2. Rewrite `emulate` in `victory-loader/src/console_insn.rs`: its steps were ported from XCL's `eh.rs`,
+   GPL-2.0-only, which a GPL-3.0-or-later program cannot include (AGENTS.md rule 10). The decoder it used
+   (`console_insn_decode.rs`, XCL's `insn.rs`) is replaced on this branch by `console_decode.rs`, written from
+   the public encodings and compared with it on 3 million generated inputs.
 3. Mesh shaders on Pascal: translate the title's mesh programs to compute writing vertex and primitive buffers,
    drawn by a pass-through vertex shader (lane n exports vertex n and primitive n, so the layout is direct).
 4. RAM: cap the shader/pipeline caches and the layer's card buffers for 16 GB.
