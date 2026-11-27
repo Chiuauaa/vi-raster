@@ -93,11 +93,10 @@ does not check. Mesh tests skip (no mesh shaders).
 
 1. If step 1 above shows the 4-byte forms hot: patch them by relocating the following instruction into the stub
    (needs a length decoder and no branch target inside the moved bytes).
-2. Rewrite `emulate` in `victory-loader/src/console_insn.rs`: its steps were ported from XCL's `eh.rs`,
-   GPL-2.0-only, which a GPL-3.0-or-later program cannot include (AGENTS.md rule 10). The decoder it used
-   (`console_insn_decode.rs`, XCL's `insn.rs`) is replaced on this branch by `console_decode.rs`, written from
-   the public encodings and compared with it on 3 million generated inputs. `emulate` should be rewritten by
-   someone who has not read it (this branch's author has), or relicensed by XCL's author.
+2. Licence, settled: XCL is GPL-3.0-or-later since its commit 06f90c1 (2026-11-27, pull request #3002), so
+   `emulate` in `victory-loader/src/console_insn.rs` (ported from XCL's `eh.rs`) may stay. The decoder is
+   `console_decode.rs` anyway, written from the public encodings. XCL's code can now be ported: its zero-copy
+   unified memory (`crates/xcl/src/gpu/uma.rs`), its XMA2 decoder and its direct DXIL emitter.
 3. Mesh shaders on Pascal: translate the title's mesh programs to compute writing vertex and primitive buffers,
    drawn by a pass-through vertex shader (lane n exports vertex n and primitive n, so the layout is direct).
 4. RAM: cap the shader/pipeline caches and the layer's card buffers for 16 GB.

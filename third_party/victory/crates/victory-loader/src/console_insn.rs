@@ -3,8 +3,8 @@
 //! its first frames), and the vectored handler steps over them here.
 //!
 //! The decoder is `console_decode.rs`, written from the public encodings. `emulate`'s steps were
-//! ported from XCL (github.com/ivall/xcl, GPL-2.0-only) `eh.rs` `emulate_console_only`, which a
-//! GPL-3.0-or-later program cannot carry: still to be rewritten (docs/low-end-pc.md).
+//! ported from XCL (github.com/xcl-dev/xcl) `eh.rs` `emulate_console_only`; XCL is
+//! GPL-3.0-or-later since its commit 06f90c1 (2026-11-27, pull request #3002), as this is.
 
 use crate::console_decode as decode;
 

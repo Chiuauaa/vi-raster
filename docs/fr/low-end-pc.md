@@ -97,12 +97,11 @@ vkd3d-proton ne vérifie pas. Les tests mesh sont sautés (pas de mesh shaders).
 
 1. Si l'étape 1 ci-dessus montre les formes de 4 octets chaudes : les patcher en déplaçant l'instruction suivante
    dans le stub (il faut un décodeur de longueurs et aucune cible de saut dans les octets déplacés).
-2. Réécrire `emulate` dans `victory-loader/src/console_insn.rs` : ses étapes viennent de `eh.rs` de XCL,
-   GPL-2.0 seulement, qu'un programme GPL-3.0-or-later ne peut pas inclure (règle 10 d'AGENTS.md). Le décodeur
-   qu'il utilisait (`console_insn_decode.rs`, le `insn.rs` de XCL) est remplacé sur cette branche par
-   `console_decode.rs`, écrit d'après les encodages publics et comparé à lui sur 3 millions d'entrées générées.
-   `emulate` devrait être réécrit par quelqu'un qui ne l'a pas lu (l'auteur de cette branche l'a lu), ou
-   relicencié par l'auteur de XCL.
+2. Licence réglée : XCL est GPL-3.0-or-later depuis son commit 06f90c1 (2026-11-27, pull request #3002), donc
+   `emulate` dans `victory-loader/src/console_insn.rs` (porté de `eh.rs` de XCL) peut rester. Le décodeur est de
+   toute façon `console_decode.rs`, écrit d'après les encodages publics. Le code de XCL peut désormais être
+   porté : sa mémoire unifiée sans copie (`crates/xcl/src/gpu/uma.rs`), son décodeur XMA2 et son émetteur DXIL
+   direct.
 3. Mesh shaders sur Pascal : traduire les programmes mesh du titre en compute qui écrit des tampons de sommets et
    de primitives, dessinés par un vertex shader de passage (la voie n exporte le sommet n et la primitive n, la
    disposition est donc directe).
