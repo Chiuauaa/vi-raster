@@ -462,6 +462,16 @@ fn linux_nvidia_leaves_zero_copy_off_and_the_override_set_needs_no_late_wait() {
 }
 
 #[test]
+fn linux_nvidia_carries_the_m1lk_ports_it_measured() {
+    // Ported from 3cvil/M1LK (measured there on Windows): write-combining copy-back skipped, watchdog disarmed.
+    assert!(LINUX_NVIDIA.contains(&("VICTORY_SKIP_WC_BACK", "1")));
+    assert!(LINUX_NVIDIA.contains(&("VICTORY_NO_WATCHDOG", "1")));
+    let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-amd"]));
+    assert_eq!(value(&env, "VICTORY_SKIP_WC_BACK"), None, "other profiles keep VIctory's default");
+    assert_eq!(value(&env, "VICTORY_NO_WATCHDOG"), None, "other profiles keep VIctory's default");
+}
+
+#[test]
 fn linux_nvidia_keeps_ray_tracing_off_and_the_texture_check_on_the_cards_budget() {
     for key in ["VICTORY_BVH_BUILDER", "VICTORY_RT_RESOLVE", "VICTORY_ACTIVATE_RAYS", "VICTORY_TEXTURE_BUDGET_MB"] {
         assert!(LINUX_NVIDIA.iter().all(|(k, _)| *k != key), "{key} must stay unset");

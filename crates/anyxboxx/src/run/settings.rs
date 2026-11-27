@@ -168,6 +168,15 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
     // estimate (no flicker as the view turns): GPU only, +0.22 ms at 1280x720 measured on a GTX 1070.
     ("VICTORY_AMBIENT_AO", "1,1.5"),
     ("VICTORY_AMBIENT_SMOOTH", "150,1.5"),
+    // Ported from 3cvil/M1LK, measured by M1LK on an RTX 4060 Laptop 8 GB / i5-12500H / 16 GB under Windows, NOT
+    // on Linux: what shaders write to write-combining title memory is not fetched back (copy-back 170 -> 28 ms a
+    // frame, median 2.8 -> 3.6 fps, M1LK test 5; victory-gpu `wc_back`). Stale bytes are possible where the CPU
+    // writes part of such a piece; `--override VICTORY_SKIP_WC_BACK=0` turns it off.
+    ("VICTORY_SKIP_WC_BACK", "1"),
+    // The title's watchdog ends the run when a heavy frame stalls its main thread for about 30 s (paging on 16 GB,
+    // 4 cores): two byte-checked patches disarm it (victory-loader `watchdog`). On by default in M1LK's launcher,
+    // in all its 20-minute runs (Windows); not measured on Linux.
+    ("VICTORY_NO_WATCHDOG", "1"),
     // Zero-copy title memory (LINUX_NVIDIA_ZERO_COPY) stays off here until it is measured in the game.
 ];
 

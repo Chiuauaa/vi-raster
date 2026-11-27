@@ -21,6 +21,27 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 pub(crate) mod thin;
 
+/// The most rectangles one host clear call carries.
+///
+/// NVIDIA's user-mode driver aborts the process when a render-target clear
+/// carries 64 or more rectangles (Belobug #185); 16 is D3D12's scissor bound
+/// and safe on every driver. Depth clears share the treatment. Splitting
+/// changes nothing a clear does. Ported from 3cvil/M1LK 485d2711.
+pub(crate) const MAX_CLEAR_RECTS: usize = 16;
+
+/// Splits a clear's rectangle list into calls of at most [`MAX_CLEAR_RECTS`].
+///
+/// `None` (no rectangles: the whole view) stays one call with `None`, since
+/// zero rectangles means "everything" and must not become an empty slice.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn clear_batches<T>(rects: Option<&[T]>) -> impl Iterator<Item = Option<&[T]>> {
+    let (whole, chunks) = match rects {
+        Some(r) if !r.is_empty() => (None, Some(r.chunks(MAX_CLEAR_RECTS))),
+        _ => (Some(None), None),
+    };
+    whole.into_iter().chain(chunks.into_iter().flatten().map(Some))
+}
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -1449,7 +1470,9 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
+            for batch in clear_batches(rects) {
+                list.list.ClearRenderTargetView(rtv, color, batch);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -1495,8 +1518,15 @@ extern "system" fn clear_dsv(
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            for batch in clear_batches(rects) {
+                list.list.ClearDepthStencilView(
+                    dsv,
+                    D3D12_CLEAR_FLAGS(flags as i32 & 3),
+                    depth,
+                    stencil,
+                    batch,
+                );
+            }
         };
     }
     #[cfg(not(windows))]
@@ -2470,6 +2500,21 @@ pub(crate) fn has_newer_table(list: This) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clears_split_into_batches_of_sixteen() {
+        // No rectangle list: one call for the whole view.
+        let whole: Vec<_> = clear_batches::<u32>(None).collect();
+        assert_eq!(whole, vec![None]);
+        let empty: Vec<Option<&[u32]>> = clear_batches(Some(&[][..])).collect();
+        assert_eq!(empty, vec![None]);
+        let rects: Vec<u32> = (0..70).collect();
+        let b: Vec<_> = clear_batches(Some(&rects[..])).map(Option::unwrap).collect();
+        assert_eq!(b.iter().map(|c| c.len()).collect::<Vec<_>>(), [16, 16, 16, 16, 6]);
+        assert_eq!(b.concat(), rects);
+        let one = [7u32; MAX_CLEAR_RECTS];
+        assert_eq!(clear_batches(Some(&one[..])).count(), 1);
+    }
     use crate::object::slot;
 
     #[test]
