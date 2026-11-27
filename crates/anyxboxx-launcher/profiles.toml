@@ -123,6 +123,9 @@ VKD3D_CONFIG = "descriptor_heap"
 DXVK_CONFIG = "dxgi.hideNvidiaGpu = False"
 # The stand-in for the traced indirect light (as windows-nvidia): rooms are black without it.
 VICTORY_AMBIENT = "0.8"
+# Occlusion over the stand-in and per-cell smoothing (GPU only, +0.22 ms at 720p on a GTX 1070).
+VICTORY_AMBIENT_AO = "1,1.5"
+VICTORY_AMBIENT_SMOOTH = "150,1.5"
 
 # ---------------------------------------------------------------------------------------------
 # Fallbacks: VIctory's own defaults (empty set), nothing measured with these hosts.

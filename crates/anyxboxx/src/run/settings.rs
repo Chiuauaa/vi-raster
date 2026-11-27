@@ -161,6 +161,10 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
     // The stand-in for the traced indirect light, as in `TUNED`: with the ray-tracing structure builder off
     // (VIctory's default) rooms are otherwise black where no lamp or sun reaches.
     ("VICTORY_AMBIENT", "0.8"),
+    // Screen-space occlusion over the stand-in (less light leaking into rooms) and per-cell smoothing of its
+    // estimate (no flicker as the view turns): GPU only, +0.22 ms at 1280x720 measured on a GTX 1070.
+    ("VICTORY_AMBIENT_AO", "1,1.5"),
+    ("VICTORY_AMBIENT_SMOOTH", "150,1.5"),
 ];
 
 /// Picture first (`--quality`): applied after the tuned set, before `--override`.
