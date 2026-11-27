@@ -122,7 +122,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
+pub use lower::{host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use mesh_fallback::{MeshFallback, MeshLayout, SLOT_MESH_OUT, emit_mesh_compute, mesh_fallback_vs, translate_mesh_compute};
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -3247,6 +3247,54 @@ mod barycentric_tests {
         }
         words.extend([e0, e1, 0xBF81_0000]);
         pixel(&words, PERSP_CENTER).unwrap()
+    }
+
+    /// `f` translated as for a host without barycentrics.
+    fn without_barycentrics<R>(f: impl FnOnce() -> R) -> R {
+        let was = lower::TEST_NO_BARYCENTRICS.replace(Some(true));
+        let r = f();
+        lower::TEST_NO_BARYCENTRICS.set(was);
+        r
+    }
+
+    /// Without host barycentrics, I and J read as values come from the
+    /// stand-in input the mesh fallback writes: three perspective floats in
+    /// the top register, no `SV_Barycentrics`, no Barycentrics feature.
+    #[test]
+    fn barycentrics_without_the_host_feature_read_a_stand_in() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let shader = without_barycentrics(|| pixel(&words, PERSP_CENTER)).unwrap();
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0, "Barycentrics feature declared");
+        assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
+        let bary: Vec<_> = inputs.iter().filter(|e| e.name == mesh_fallback::BARY_NAME).collect();
+        assert_eq!(bary.len(), 1, "{inputs:?}");
+        let b = bary[0];
+        // (`ISG1` carries no interpolation mode.)
+        assert_eq!((b.row, b.col, b.cols, b.kind), (Some(31), 0, 3, 0));
+        validate(&shader);
+    }
+
+    /// Without host barycentrics, a first half reads vertices 1 and 2 of
+    /// its attribute from constant copies (vertex 0 from the attribute
+    /// itself) instead of `GetAttributeAtVertex`.
+    #[test]
+    fn vertex_values_without_the_host_feature_read_copies() {
+        let shader = without_barycentrics(|| first_half_pixel(false));
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0, "Barycentrics feature declared");
+        assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
+        // P0 + i (P1 - P0): I from the stand-in weights (row 31), vertex 1
+        // from a copy of TEXCOORD0 (row 0, its index) below them; vertex 2
+        // is not read.
+        let name = mesh_fallback::VERTEX_NAMES[1];
+        let copy = inputs.iter().find(|e| e.name == name);
+        let copy = copy.unwrap_or_else(|| panic!("no {name}: {inputs:?}"));
+        assert_eq!((copy.index, copy.cols, copy.row), (0, 4, Some(30)), "{copy:?}");
+        assert!(inputs.iter().any(|e| e.name == mesh_fallback::BARY_NAME && e.row == Some(31)));
+        assert!(inputs.iter().all(|e| e.name != mesh_fallback::VERTEX_NAMES[2]), "{inputs:?}");
+        validate(&shader);
     }
 
     #[test]

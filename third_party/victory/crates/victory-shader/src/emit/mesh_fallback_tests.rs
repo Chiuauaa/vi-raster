@@ -463,3 +463,75 @@ fn fallback_culls_past_the_requested_counts() {
     }
     assert!(ran > 0 || Host::new(false).is_err(), "no device ran");
 }
+
+/// A pixel shader as one translated for a host without barycentrics
+/// reads it: the stand-in weights (`BARY_NAME`, perspective, row 5) and
+/// vertex 1's copy of TEXCOORD0 (`VERTEX_NAMES[1]`, index 1: TEXCOORD0's
+/// register; row 6). It writes (weights' sum, the copy's x, weight 1, 1).
+fn bary_stand_in_ps() -> HostShader {
+    use super::bitcode::{Attr, Bin, Term};
+    use super::mesh_fallback::{BARY_NAME, VERTEX_NAMES};
+    let mut s = super::shader::Shader::new(true);
+    let bary = super::container::SigElement { cols: 3, ..element(BARY_NAME, 0, 2, 5, 7) };
+    let copy = super::container::SigElement { index: 1, ..element(VERTEX_NAMES[1], 0, 1, 6, 1) };
+    s.inputs = vec![element("SV_Position", 3, 4, 0, 0), element("TEXCOORD", 0, 2, 1, 0), bary, copy];
+    s.outputs = vec![element("SV_Target", 16, 0, 0, 0xF)];
+    let b = s.entry;
+    let load = |s: &mut super::shader::Shader, id: u32, col: u8| {
+        let args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+        let f32t = s.t.f32;
+        s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &args)
+    };
+    let [w0, w1, w2] = [load(&mut s, 2, 0), load(&mut s, 2, 1), load(&mut s, 2, 2)];
+    let sum = s.m.bin(b, Bin::Add, w0, w1);
+    let sum = s.m.bin(b, Bin::Add, sum, w2);
+    let values = [sum, load(&mut s, 3, 0), w1, s.m.f32(1.0f32.to_bits())];
+    for (c, v) in values.into_iter().enumerate() {
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c as u8), v];
+        let void = s.t.void;
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &args);
+    }
+    s.m.terminate(b, Term::Ret);
+    HostShader {
+        dxil: s.finish(),
+        ..constant_ps()
+    }
+}
+
+/// The vertex shader writes the stand-ins at the registers the pixel
+/// shader reads them from.
+#[test]
+fn barycentric_stand_ins_take_the_pixel_shaders_registers() {
+    use super::mesh_fallback::{BARY_NAME, VERTEX_NAMES};
+    let f = attributed_mesh();
+    let vs = mesh_fallback_vs(&f.layout, Some(&bary_stand_in_ps().dxil)).unwrap();
+    validate("vertex shader", &vs.dxil);
+    let c = Container::parse(&vs.dxil).unwrap();
+    let outputs = super::signature(c.part(crate::dxbc::FourCC::OSG1).unwrap().data).unwrap();
+    let bary = outputs.iter().find(|e| e.name == BARY_NAME).unwrap();
+    assert_eq!((bary.row, bary.cols), (Some(5), 3));
+    let copy = outputs.iter().find(|e| e.name == VERTEX_NAMES[1]).unwrap();
+    assert_eq!((copy.row, copy.index), (Some(6), 1));
+}
+
+/// Through the fallback the stand-in weights add up to 1 and vary over the
+/// triangle, and vertex 1's copy holds TEXCOORD0 (0.5 at every vertex).
+#[test]
+fn barycentric_stand_ins_reach_the_pixel_shader() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let f = attributed_mesh();
+    let ps = bary_stand_in_ps();
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            continue;
+        };
+        let texels = fallback_draw(&host, &f, &ps, 1).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let bad: Vec<_> = texels
+            .iter()
+            .filter(|t| (t[0] - 1.0).abs() > 1e-4 || (t[1] - 0.5).abs() > 1e-5 || !(0.0..=1.0).contains(&t[2]))
+            .collect();
+        assert!(bad.is_empty(), "{label}: {} of 256 texels, first {:?}", bad.len(), bad[0]);
+        let (lo, hi) = texels.iter().fold((f32::MAX, f32::MIN), |(l, h), t| (l.min(t[2]), h.max(t[2])));
+        assert!(hi - lo > 0.25, "{label}: weight 1 only from {lo} to {hi}");
+    }
+}

@@ -1722,8 +1722,44 @@ fn own_bits_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(emulated_barycentrics()),
+    ]
+}
+
+static HOST_NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host's pixel shaders have barycentrics
+/// (`SV_Barycentrics` and `GetAttributeAtVertex`; D3D12 options 3). Without
+/// them (NVIDIA Pascal and older, Intel Arc under vkd3d-proton) the host
+/// refuses every pipeline whose pixel shader uses them, so the translator
+/// reads plain inputs instead, which the mesh fallback's vertex shader
+/// writes ([`super::mesh_fallback`]): the corner's weights as
+/// [`super::mesh_fallback::BARY_NAME`] and the primitive's vertices 1 and 2
+/// as [`super::mesh_fallback::VERTEX_NAMES`].
+pub fn set_host_barycentrics(on: bool) {
+    HOST_NO_BARYCENTRICS.store(!on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`emulated_barycentrics`], for its thread only.
+    pub(super) static TEST_NO_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether barycentrics are read from inputs of the mesh fallback
+/// ([`set_host_barycentrics`]).
+pub(super) fn emulated_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NO_BARYCENTRICS.get() {
+        return on;
+    }
+    HOST_NO_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3457,6 +3493,12 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if emulated_barycentrics() {
+            return match self.bary_input(mode) {
+                Some(id) => self.load_any_input(id, index + 1),
+                None => Val::Missing("barycentrics without a spare input register"),
+            };
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -12107,6 +12149,16 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        if emulated_barycentrics() {
+            // Vertex 0 is the provoking vertex: the constant element itself.
+            let copy = if k == 0 { Some(id) } else { self.vertex_copy(id, k) };
+            if let Some(copy) = copy {
+                let entry = self.s.entry;
+                if let Val::I32(x) = self.load_any_input(copy, col) {
+                    return self.s.m.cast(entry, Cast::Bitcast, x, self.s.t.f32);
+                }
+            }
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -12136,6 +12188,68 @@ impl<'a> Lower<'a> {
         } else {
             v
         }
+    }
+
+    /// The highest input register no element holds, for the inputs that
+    /// stand in for barycentrics (from the top, clear of the console's
+    /// attribute rows, which count from 0).
+    fn spare_input_row(&self) -> Option<u32> {
+        (0..super::mesh_fallback::INPUT_ROWS)
+            .rev()
+            .find(|&r| self.s.inputs.iter().all(|e| e.row != Some(r)))
+    }
+
+    /// The input that stands in for `SV_Barycentrics` of interpolation
+    /// `mode` on a host without barycentrics ([`emulated_barycentrics`]):
+    /// three floats, the weights of vertices 0, 1 and 2, which the mesh
+    /// fallback's vertex shader writes as 1 at its own corner and 0 at the
+    /// others, so the host's interpolation of `mode` makes the weights.
+    fn bary_input(&mut self, mode: u8) -> Option<usize> {
+        let name = super::mesh_fallback::BARY_NAME;
+        let mine = |e: &SigElement| e.name == name;
+        if let Some(id) = self.s.inputs.iter().position(|e| mine(e) && e.interp == mode) {
+            return Some(id);
+        }
+        let index = self.s.inputs.iter().filter(|e| mine(e)).count() as u32;
+        let row = self.spare_input_row()?;
+        self.s.inputs.push(SigElement {
+            name: name.into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp: mode,
+            row: Some(row),
+            col: 0,
+            cols: 3,
+            usage: 0,
+            half: false,
+        });
+        Some(self.s.inputs.len() - 1)
+    }
+
+    /// The constant input that stands in for vertex `k` (1 or 2) of the
+    /// constant element `id` on a host without barycentrics: the same
+    /// columns, named [`super::mesh_fallback::VERTEX_NAMES`]`[k]` with
+    /// the element's register as its index, which the mesh fallback's
+    /// vertex shader fills from vertex `k` of its primitive.
+    fn vertex_copy(&mut self, id: usize, k: u8) -> Option<usize> {
+        let name = *super::mesh_fallback::VERTEX_NAMES.get(usize::from(k))?;
+        let of = self.s.inputs[id].clone();
+        let row = of.row?;
+        let same = |e: &SigElement| e.name == name && e.index == row && e.col == of.col;
+        if let Some(copy) = self.s.inputs.iter().position(same) {
+            return Some(copy);
+        }
+        let spare = self.spare_input_row()?;
+        self.s.inputs.push(SigElement {
+            name: name.into(),
+            index: row,
+            interp: 1,
+            row: Some(spare),
+            usage: 0,
+            ..of
+        });
+        Some(self.s.inputs.len() - 1)
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit

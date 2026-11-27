@@ -43,6 +43,22 @@ use crate::native::HwStage;
 /// [`super::ROOT_CBV_SPACE`]. Below the host's other reserved slots (252-255).
 pub const SLOT_MESH_OUT: u8 = 251;
 
+/// The input a pixel shader translated for a host without barycentrics
+/// reads in place of `SV_Barycentrics` (`super::set_host_barycentrics`):
+/// three floats, which this vertex shader writes as 1 at its own corner and
+/// 0 at the other two.
+pub(crate) const BARY_NAME: &str = "VICTORYBARY";
+
+/// The constant inputs such a pixel shader reads in place of
+/// `GetAttributeAtVertex` for vertex 1 and 2 (index 0 is not used: vertex
+/// 0, the provoking one, is the constant element itself). The index of
+/// one is the register of the element it copies; this vertex shader writes
+/// that register's columns of the primitive's vertex 1 or 2.
+pub(crate) const VERTEX_NAMES: [&str; 3] = ["VICTORYVTXA", "VICTORYVTXB", "VICTORYVTXC"];
+
+/// Input registers of a pixel shader.
+pub(crate) const INPUT_ROWS: u32 = 32;
+
 /// Bits of a primitive dword per corner (a 9-bit index; the edge flag
 /// above it is not kept).
 const CORNER_BITS: u32 = 10;
@@ -250,6 +266,48 @@ enum Source {
     Vertex(u32),
     /// The primitive's outputs, from this dword.
     Primitive(u32),
+    /// The corner's barycentric weights: 1 at its own corner, 0 elsewhere.
+    Bary,
+    /// Vertex `k` of the primitive: each column from this dword of the
+    /// vertex's outputs (none: 0).
+    Corner { k: u32, dwords: [Option<u32>; 4] },
+}
+
+/// Where the columns `col..col + cols` of vertex register `row` are in a
+/// vertex's outputs.
+fn vertex_dwords(layout: &MeshLayout, row: u32, col: u8, cols: u8) -> [Option<u32>; 4] {
+    let mut out = [None; 4];
+    for (c, slot) in out.iter_mut().enumerate().take(usize::from(cols.min(4))) {
+        let ch = col + c as u8;
+        *slot = layout.vertex.iter().enumerate().find_map(|(id, e)| {
+            (e.row == Some(row) && ch >= e.col && ch < e.col + e.cols)
+                .then(|| MeshLayout::element_dword(&layout.vertex, id) + u32::from(ch - e.col))
+        });
+    }
+    out
+}
+
+/// The outputs standing in for barycentrics that the pixel shader `wanted`
+/// reads (`BARY_NAME`, `VERTEX_NAMES`), at its registers.
+fn bary_outputs(layout: &MeshLayout, wanted: &[SigElement]) -> Vec<(SigElement, Source)> {
+    let mut out = Vec::new();
+    for w in wanted {
+        if w.row.is_none() {
+            continue;
+        }
+        let mut e = w.clone();
+        e.usage = (1 << e.cols) - 1;
+        let source = if w.name == BARY_NAME {
+            Source::Bary
+        } else if let Some(k) = VERTEX_NAMES[1..].iter().position(|n| *n == w.name) {
+            let dwords = vertex_dwords(layout, w.index, w.col, w.cols);
+            Source::Corner { k: k as u32 + 1, dwords }
+        } else {
+            continue;
+        };
+        out.push((e, source));
+    }
+    out
 }
 
 /// The vertex shader's outputs: the vertex outputs as they are, then the
@@ -290,6 +348,15 @@ fn vs_outputs(layout: &MeshLayout, wanted: &[SigElement]) -> Result<Vec<(SigElem
             e.col = 0;
         }
         out.push((e, Source::Primitive(MeshLayout::element_dword(&layout.primitive, id))));
+    }
+    for (e, source) in bary_outputs(layout, wanted) {
+        let clash = out.iter().any(|(o, _)| {
+            o.row == e.row && o.col < e.col + e.cols && e.col < o.col + o.cols
+        });
+        if clash {
+            return Err(unsupported("a mesh fallback barycentrics input on a used register"));
+        }
+        out.push((e, source));
     }
     Ok(out)
 }
@@ -353,13 +420,42 @@ fn build_vs(layout: &MeshLayout, wanted: &[SigElement]) -> Result<Vec<u8>, Shade
     let p_at = s.m.bin(b, Bin::Add, base, p_at);
 
     for (id, (e, source)) in outputs.iter().enumerate() {
-        let (from, dword) = match *source {
-            Source::Vertex(d) => (v_at, d),
-            Source::Primitive(d) => (p_at, d),
+        let values = match *source {
+            Source::Vertex(d) | Source::Primitive(d) => {
+                let from = if matches!(*source, Source::Vertex(_)) { v_at } else { p_at };
+                let offset = k(&mut s, 4 * d);
+                let at = s.m.bin(b, Bin::Add, from, offset);
+                load(&mut s, buffer, at, u32::from(e.cols))
+            }
+            Source::Bary => (0..u32::from(e.cols))
+                .map(|c| {
+                    let at = k(&mut s, c);
+                    let mine = s.m.cmp(b, pred::EQ, corner, at);
+                    let (one, nought) = (k(&mut s, 1f32.to_bits()), k(&mut s, 0));
+                    s.m.select(b, mine, one, nought)
+                })
+                .collect(),
+            Source::Corner { k: which, dwords } => {
+                // Vertex `which` of the primitive, whichever corner this is.
+                let shift = k(&mut s, which * CORNER_BITS);
+                let other = s.m.bin(b, Bin::LShr, packed, shift);
+                let other = s.m.bin(b, Bin::And, other, mask);
+                let at = s.m.bin(b, Bin::Mul, other, vertex_bytes);
+                let at = s.m.bin(b, Bin::Add, at, v_base);
+                let at = s.m.bin(b, Bin::Add, base, at);
+                dwords[..usize::from(e.cols.min(4))]
+                    .iter()
+                    .map(|d| match *d {
+                        Some(d) => {
+                            let offset = k(&mut s, 4 * d);
+                            let at = s.m.bin(b, Bin::Add, at, offset);
+                            load(&mut s, buffer, at, 1)[0]
+                        }
+                        None => k(&mut s, 0),
+                    })
+                    .collect()
+            }
         };
-        let offset = k(&mut s, 4 * dword);
-        let at = s.m.bin(b, Bin::Add, from, offset);
-        let values = load(&mut s, buffer, at, u32::from(e.cols));
         for (col, &x) in values.iter().enumerate() {
             // A culled primitive: every corner at one point past the far
             // plane (x, y, z = 2 w), so it covers nothing.

@@ -1056,6 +1056,18 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // Barycentrics (NVIDIA from Turing; vkd3d-proton refuses every pipeline whose pixel
+        // shader uses them elsewhere): without them pixel shaders read stand-ins that the mesh
+        // fallback's vertex shader writes. Not reported: as before, the host has them.
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+        {
+            let on = o3.BarycentricsSupported.as_bool();
+            tracing::info!(barycentrics = on, "host barycentrics (without: the mesh fallback writes stand-ins)");
+            victory_shader::emit::set_host_barycentrics(on);
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

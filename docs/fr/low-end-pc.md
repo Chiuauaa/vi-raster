@@ -75,6 +75,24 @@ Les tests de shaders de VIctory sur la carte (`victory-shader` lib, Wine, `--tes
 1 échoué : `stub_pipeline_is_created` attend que le runtime refuse un conteneur DXIL au condensé faux, ce que
 vkd3d-proton ne vérifie pas. Les tests mesh sont sautés (pas de mesh shaders).
 
+### Coordonnées barycentriques sur Pascal (pipelines refusés, mesuré ; remplaçants écrits, pas mesurés en jeu)
+
+La GTX 1070 n'a pas `VK_KHR_fragment_shader_barycentric` : vkd3d-proton annonce `BarycentricsSupported = FALSE` et
+refuse avec `E_INVALIDARG` tout pipeline dont le pixel shader déclare `SV_Barycentrics` ou appelle
+`GetAttributeAtVertex` (`device.c`, « Attempting to use barycentrics » : son émulation ne vise que l'AMD RDNA1). Dans
+la partie du 2026-11-27 19:00 UTC, cela faisait 270 refus de dessins du repli mesh (234 paires de shaders
+distinctes, lu dans le journal), plus 20 pipelines vertex/pixel ordinaires. Leurs dessins étaient perdus.
+
+L'hôte le dit maintenant au traducteur (`set_host_barycentrics`, d'après les options 3 de D3D12). Sans
+barycentriques, un pixel shader lit des entrées ordinaires à la place : `VICTORYBARY` (trois flottants, même mode
+d'interpolation) pour les poids, et des copies constantes `VICTORYVTXB`/`VICTORYVTXC` pour les sommets 1 et 2 d'un
+attribut (le sommet 0 est le sommet provoquant, l'élément constant lui-même). Le vertex shader du repli dessine une
+liste de triangles sans indices, donc chaque coin connaît sa primitive : il écrit 1 à son coin et 0 aux autres
+(interpolés, ce sont les poids) et lit les sommets 1 et 2 dans l'enregistrement de la primitive. Exact, pas une
+approximation. Tests : ceux de la traduction et deux dessins par le repli sur la carte (les poids font 1 et varient ;
+la copie porte l'attribut). Les pipelines vertex/pixel ordinaires (dessins indexés) restent refusés : un coin y est
+partagé par plusieurs triangles. La clé de traduction change, donc la première partie retraduit les shaders.
+
 ## La mémoire à 16 Go (lu dans le code, pas mesuré)
 
 - Le mode « hôte limité » de VIctory est déjà actif sur tout PC de 32 Go ou moins (`residency::limited_host_ram`) :

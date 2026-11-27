@@ -73,6 +73,24 @@ VIctory's shader tests on the card (`victory-shader` lib, Wine, `--test-threads=
 `stub_pipeline_is_created` expects the runtime to refuse a DXIL container with a wrong digest, which vkd3d-proton
 does not check. Mesh tests skip (no mesh shaders).
 
+### Barycentrics on Pascal (pipelines refused, measured; stand-ins written, not measured in game)
+
+The GTX 1070 has no `VK_KHR_fragment_shader_barycentric`, so vkd3d-proton reports `BarycentricsSupported = FALSE`
+and refuses with `E_INVALIDARG` every pipeline whose pixel shader declares `SV_Barycentrics` or calls
+`GetAttributeAtVertex` (`device.c`, "Attempting to use barycentrics": its emulation is for AMD RDNA1 only). In the
+2026-11-27 19:00 UTC run that was 270 refusals of mesh fallback draws (234 distinct shader pairs, read from the log),
+plus 20 of ordinary vertex/pixel pipelines. Their draws were dropped.
+
+The host now tells the translator (`set_host_barycentrics`, from D3D12 options 3). Without barycentrics, a pixel
+shader reads plain inputs instead: `VICTORYBARY` (three floats, the same interpolation mode) for the weights, and
+constant copies `VICTORYVTXB`/`VICTORYVTXC` for vertices 1 and 2 of an attribute (vertex 0 is the provoking one, the
+constant element itself). The mesh fallback's vertex shader draws a non-indexed triangle list, so each corner knows
+its primitive: it writes 1 at its own corner and 0 at the others (interpolated, those are the weights) and reads
+vertices 1 and 2 from the primitive's record. Exact, not an approximation. Tests: the translation tests and two draws
+through the fallback on the card (weights add to 1 and vary; the copy holds the attribute). The ordinary vertex/pixel
+pipelines (indexed draws) stay refused: there a corner is shared by several triangles. The translation key changes,
+so the first run translates shaders again.
+
 ## RAM at 16 GB (read from the code, not measured)
 
 - VIctory's "limited host" mode is already on for any PC with 32 GB or less (`residency::limited_host_ram`):
