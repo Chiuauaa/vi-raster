@@ -458,8 +458,52 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-/// Stack reserved for each pipeline worker.
+/// Stack reserved for the thread that makes one pipeline ([`make_guarded`]).
+/// Reserved, not committed: only what is used costs memory.
 const PIPELINE_STACK: usize = 64 << 20;
+
+/// Pipelines whose making ended its thread ([`make_guarded`]).
+static BROKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Makes `p` on a thread of its own with [`PIPELINE_STACK`], so that a
+/// making that never returns its stack does not take the worker with it.
+///
+/// Under Wine with vkd3d-proton on a GTX 1070 (i3-8100, 2026-11-27) the
+/// making of a few compute pipelines recursed without end below
+/// `CreateComputePipelineState`: a 64 MiB stack was used up too. Each such
+/// thread died ("has overflowed its stack"); on the workers themselves all
+/// three died within a minute, no worker was left, 1,582 pipelines stayed
+/// "being made" and the world stayed black while the interface drew.
+/// Now the pipeline goes without a host pipeline (its draws are dropped,
+/// as for one that does not translate) and the worker goes on.
+/// A thread costs far less than the 1.4 to 5 s a pipeline takes there.
+fn make_guarded(p: &Arc<Pending>) {
+    let q = p.clone();
+    let spawned = std::thread::Builder::new()
+        .name("victory-pipeline-make".into())
+        .stack_size(PIPELINE_STACK)
+        .spawn(move || q.make());
+    let Ok(child) = spawned else {
+        p.make();
+        return;
+    };
+    // A thread that died without returning leaves no result: `join` then
+    // panics or reports a panic; either way the pipeline was not made.
+    let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child.join()));
+    if matches!(joined, Ok(Ok(()))) && p.made.get().is_some() {
+        return;
+    }
+    let n = BROKEN.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::warn!(
+        shaders = %hashes(p),
+        broken_so_far = n,
+        "the making of a host pipeline ended its thread: it goes without one (its draws are dropped)"
+    );
+    let _ = p.made.set(None);
+    let (lock, done) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    done.notify_all();
+}
 
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
@@ -508,13 +552,7 @@ fn workers() -> bool {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
-                // Translating and compiling a big shader runs deep: with
-                // the default 2 MiB all three workers of an i3-8100 run
-                // under Wine overflowed their stacks within a minute
-                // (2026-11-27), no worker was left and the world stayed
-                // black ("being made" stuck at 1,582). Reserved, not
-                // committed: only what is used costs memory.
-                .stack_size(PIPELINE_STACK)
+
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
@@ -528,7 +566,7 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
-                        p.make();
+                        make_guarded(&p);
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
