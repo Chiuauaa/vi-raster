@@ -126,6 +126,8 @@ VICTORY_AMBIENT = "0.8"
 # Occlusion over the stand-in and per-cell smoothing (GPU only, +0.22 ms at 720p on a GTX 1070).
 VICTORY_AMBIENT_AO = "1,1.5"
 VICTORY_AMBIENT_SMOOTH = "150,1.5"
+# Zero-copy title memory (docs/low-end-pc.md), off until measured in the game; to try it, use the overrides
+# VICTORY_INPLACE=2 and VICTORY_INPLACE_VIEWS=1 (they are not profile values: the CLI test compares this table).
 
 # ---------------------------------------------------------------------------------------------
 # Fallbacks: VIctory's own defaults (empty set), nothing measured with these hosts.

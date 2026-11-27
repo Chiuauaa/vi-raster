@@ -11,7 +11,9 @@ use std::process::Command;
 
 use clap::{Args, ValueEnum};
 
-pub use settings::{ALWAYS, LINUX_AMD, LINUX_NVIDIA, QUALITY, TUNED, logical_cpus, pool_sizes};
+pub use settings::{
+    ALWAYS, LINUX_AMD, LINUX_NVIDIA, LINUX_NVIDIA_ZERO_COPY, QUALITY, TUNED, logical_cpus, pool_sizes,
+};
 pub use steps::{
     Env, GAME_EXE, PRECOMPILED_DLLS, SHADERS, Victory, environment, game_exe, status, warm_archives,
 };

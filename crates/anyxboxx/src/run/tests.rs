@@ -451,6 +451,17 @@ fn linux_nvidia_profile_shows_the_card_as_nvidia_and_sets_the_proton_values() {
 }
 
 #[test]
+fn linux_nvidia_leaves_zero_copy_off_and_the_override_set_needs_no_late_wait() {
+    for (key, _) in LINUX_NVIDIA_ZERO_COPY {
+        assert!(LINUX_NVIDIA.iter().all(|(k, _)| k != key), "{key} stays off in the profile until measured");
+    }
+    assert!(LINUX_NVIDIA.contains(&("VICTORY_LATE_WAIT", "0")), "VICTORY_INPLACE=2 must not meet late wait");
+    let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-nvidia"]));
+    assert_eq!(value(&env, "VICTORY_INPLACE"), None);
+    assert_eq!(value(&env, "VICTORY_INPLACE_VIEWS"), None);
+}
+
+#[test]
 fn linux_nvidia_keeps_ray_tracing_off_and_the_texture_check_on_the_cards_budget() {
     for key in ["VICTORY_BVH_BUILDER", "VICTORY_RT_RESOLVE", "VICTORY_ACTIVATE_RAYS", "VICTORY_TEXTURE_BUDGET_MB"] {
         assert!(LINUX_NVIDIA.iter().all(|(k, _)| *k != key), "{key} must stay unset");
