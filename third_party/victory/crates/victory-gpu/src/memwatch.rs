@@ -27,10 +27,21 @@ pub(crate) enum Kind {
     Filled = 0,
     Target = 1,
     Buffer = 2,
+    /// Card buffers lists hold for their own work: the mesh fallback's
+    /// output and arguments, clamped indirect arguments.
+    ListCard = 3,
+    /// Mesh fallback buffers no list holds, kept for the next list.
+    ListSpare = 4,
 }
 
-const KINDS: usize = 3;
-const NAMES: [&str; KINDS] = ["textures filled by the title", "targets", "host copies of title buffers"];
+const KINDS: usize = 5;
+const NAMES: [&str; KINDS] = [
+    "textures filled by the title",
+    "targets",
+    "host copies of title buffers",
+    "card scratch held by lists",
+    "spare mesh fallback buffers",
+];
 
 /// Per kind: alive, bytes alive, made since the start, let go since the start.
 static COUNTS: [[AtomicU64; 4]; KINDS] = [const { [const { AtomicU64::new(0) }; 4] }; KINDS];

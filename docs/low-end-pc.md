@@ -350,9 +350,29 @@ buffers) with how many were made and let go that second; every 10 s the slope of
 peak) and the target shapes holding the most bytes; and every target as it is made (size, format, bytes, how many
 of that shape alive and made).
 
-Next run: `--override VICTORY_MEMWATCH=1 --override VICTORY_OUTPUT=1920x1080 --override VICTORY_CARD_BUFFERS_MB=512
---override VICTORY_TEXTURE_ROOM_PERCENT=60`. Any budget must keep room for the ~2,850 indirect executions a frame
+Next run: `--override VICTORY_MEMWATCH=1 --override VICTORY_CARD_BUFFERS_MB=512
+--override VICTORY_TEXTURE_ROOM_PERCENT=60` (no `VICTORY_OUTPUT`: with `--console series-s` anything but 1920x1080
+crashes the title's FidelityFX upscaler). Any budget must keep room for the ~2,850 indirect executions a frame
 still dropped: they will add card memory once they draw.
+
+### Mesh fallback buffers shared between lists (written, not measured in game)
+
+Run of 22:11 UTC: in the world the card went to 7.5 GB in 5 s, then the driver's pinned PC memory from 4.5 to
+10.1 GB in 35 s and the OOM killer ended the run, while memwatch's kinds (textures, targets, buffer copies) stayed
+flat. Read from the code: each host list kept its mesh fallback output and argument buffers
+(`HostList::mesh_out` / `mesh_plan`, card memory) for as long as it lived, and an indirect mesh execution asks for
+the whole cap (`VICTORY_MESH_FALLBACK_MB`, 64 MiB). The idle list pool (`list.rs`, up to 512 lists) counted only
+their upload chunks, so hundreds of lists could each hold 64 MiB of card memory doing nothing. Forks without the
+mesh fallback (fxceless, 9 min in the world on this card) never had these buffers.
+
+Now (`host.rs`, `MESH_SPARE`): a list takes them from a shared spare (the smallest that holds what it needs) or
+makes them at its first fallback pass of a recording, and gives them back at its reset, which only happens after
+its last submission ran (its fence); a list the idle pool does not keep gives them back too. The spare keeps at
+most `VICTORY_MESH_SPARE_MB` (512 by default) and frees the rest; `VICTORY_MESH_SPARE_MB=0` restores the old
+per-list buffers. memwatch now also logs "card scratch held by lists" (mesh fallback output and arguments,
+clamped indirect arguments) and "spare mesh fallback buffers", so the next run says whether this was the missing
+~5 GB. Unit tests for the spare pass; the victory-gpu suite on the GTX 1070 shows only the failures it had
+before (watch ×3, descriptor views ×1, anisotropic sampler mip ×1).
 
 ## What to measure first (diagnostics build)
 

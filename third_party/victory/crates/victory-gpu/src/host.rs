@@ -1333,16 +1333,20 @@ pub(crate) struct HostList {
     card_budget: OnceLock<Option<ID3D12Resource>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
-    indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    indirect_args: Mutex<Option<CardScratch>>,
     /// Device-local output buffer of the mesh fallback's compute passes
-    /// (`crate::pipeline::mesh_fallback`), grown to the largest recorded on
-    /// the list. Each pass takes it from the common state and leaves it
-    /// there.
-    mesh_out: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// (`crate::pipeline::mesh_fallback`), taken from [`MESH_SPARE`] (or
+    /// made) on the list's first fallback pass of a recording, grown to
+    /// the largest recorded on it, and given back when the list is reset.
+    /// Each pass takes it from the common state and leaves it there.
+    mesh_out: Mutex<Option<CardScratch>>,
     /// Device-local buffer of the mesh fallback's indirect arguments
-    /// (`crate::indirect::mesh_plan`), grown as `mesh_out`, in the common
-    /// state between executions.
-    mesh_plan: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// (`crate::indirect::mesh_plan`), as `mesh_out`, in the common state
+    /// between executions.
+    mesh_plan: Mutex<Option<CardScratch>>,
+    /// Mesh fallback buffers replaced by larger ones in this recording
+    /// (its earlier passes use them), given back with them at the reset.
+    mesh_retired: Mutex<Vec<CardScratch>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -2053,6 +2057,105 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// A device-local scratch buffer a list holds for its own work (mesh
+/// fallback output and arguments, clamped indirect arguments): the
+/// buffer and its bytes, counted by `VICTORY_MEMWATCH` while it lives.
+pub(crate) struct CardScratch {
+    buffer: ID3D12Resource,
+    size: u64,
+}
+
+// SAFETY: a D3D12 resource, free-threaded; its holder uses it from one
+// thread at a time.
+unsafe impl Send for CardScratch {}
+
+impl CardScratch {
+    fn new(buffer: ID3D12Resource, size: u64) -> Self {
+        crate::memwatch::made(crate::memwatch::Kind::ListCard, size);
+        CardScratch { buffer, size }
+    }
+}
+
+impl Drop for CardScratch {
+    fn drop(&mut self) {
+        crate::memwatch::gone(crate::memwatch::Kind::ListCard, self.size);
+    }
+}
+
+/// Mesh fallback buffers no list holds. Before, each host list kept the
+/// largest it had ever used for as long as it lived: an indirect mesh
+/// execution takes the whole cap (`VICTORY_MESH_FALLBACK_MB`, 64 MiB), and
+/// with up to [`crate::list`]'s 512 idle lists, and the title's own, each
+/// holding one, the card filled and the driver moved the rest to pinned PC
+/// memory (Pascal, world entry: card 7.5 of 8 GB, then 4.5 → 10 GB of
+/// pinned PC memory in 35 s, OOM). Now a list holds them only while it
+/// records and runs: they come back here at its reset, which is after its
+/// last submission ran (its fence), and the next list to need one takes
+/// it. Their state between uses is the common one, as before.
+static MESH_SPARE: Mutex<Spare<CardScratch>> = Mutex::new(Spare::new());
+
+/// The most bytes [`MESH_SPARE`] keeps (`VICTORY_MESH_SPARE_MB`, 512 by
+/// default; past it, given-back buffers are freed). `VICTORY_MESH_SPARE_MB=0`:
+/// none kept and none shared, each list keeps its own, as before.
+fn mesh_spare_most() -> Option<u64> {
+    static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    *MOST.get_or_init(|| parse_spare_mb(std::env::var("VICTORY_MESH_SPARE_MB").ok().as_deref()))
+}
+
+fn parse_spare_mb(value: Option<&str>) -> Option<u64> {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(mb) => Some(mb.min(8 << 10) << 20),
+        None => Some(512 << 20),
+    }
+}
+
+impl<T> Spare<T> {
+    /// The smallest kept thing of at least `needed` bytes.
+    fn take_fit(&mut self, needed: u64) -> Option<T> {
+        let at = (0..self.kept.len())
+            .filter(|&i| self.kept[i].1 >= needed)
+            .min_by_key(|&i| self.kept[i].1)?;
+        let (thing, size) = self.kept.swap_remove(at);
+        self.bytes -= size;
+        Some(thing)
+    }
+}
+
+/// A list's mesh fallback buffer of at least `needed` bytes from
+/// [`MESH_SPARE`], if one is kept.
+fn take_mesh_spare(needed: u64) -> Option<CardScratch> {
+    mesh_spare_most()?;
+    let taken = MESH_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_fit(needed)?;
+    crate::memwatch::gone(crate::memwatch::Kind::ListSpare, taken.size);
+    Some(taken)
+}
+
+/// Mesh fallback buffers a list is done with (after its submissions ran):
+/// kept in [`MESH_SPARE`] up to its limit, the largest first; the rest
+/// freed (outside the lock).
+fn give_mesh_spare(mut buffers: Vec<CardScratch>) {
+    let Some(most) = mesh_spare_most() else {
+        return;
+    };
+    if buffers.is_empty() {
+        return;
+    }
+    buffers.sort_by_key(|b| std::cmp::Reverse(b.size));
+    let mut freed = Vec::new();
+    {
+        let mut spare = MESH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for b in buffers {
+            let size = b.size;
+            match spare.give(b, size, most) {
+                None => crate::memwatch::made(crate::memwatch::Kind::ListSpare, size),
+                Some(back) => freed.push(back),
+            }
+        }
+    }
+    drop(freed);
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -4468,6 +4571,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 mesh_out: Mutex::default(),
                 mesh_plan: Mutex::default(),
+                mesh_retired: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -6708,8 +6812,8 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.textures_back();
-        let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((scratch, _)) = scratch {
+        let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.buffer.clone());
+        if let Some(scratch) = scratch {
             self.indirect_common(&scratch);
         }
         self.batches_common();
@@ -6780,6 +6884,7 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        self.give_mesh_buffers();
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -7572,24 +7677,24 @@ impl HostList {
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
-            && *cap >= needed
+        if let Some(s) = &*slot
+            && s.size >= needed
         {
-            return Some(buffer.clone());
+            return Some(s.buffer.clone());
         }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
+        let prev = slot.as_ref().map_or(0, |s| s.size);
         let alloc = prev
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
         let buffer = host()?.uav_buffer(alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
+        let old = slot.replace(CardScratch::new(buffer.clone(), alloc));
         drop(slot);
-        if let Some((old_buf, _)) = old {
+        if let Some(CardScratch { buffer: old_buf, .. }) = &old {
             // It ends the list common, as every scratch buffer does.
-            self.indirect_common(&old_buf);
-            self.keep(&old_buf);
+            self.indirect_common(old_buf);
+            self.keep(old_buf);
         }
         Some(buffer)
     }
@@ -7599,13 +7704,59 @@ impl HostList {
     /// is reset: earlier passes of this recording use it). In the common
     /// state between passes.
     pub(crate) fn mesh_out(&self, size: u64) -> Option<ID3D12Resource> {
-        grown(&self.mesh_out, size, |buffer| self.keep(buffer), "mesh fallback output")
+        self.mesh_buffer(&self.mesh_out, size, "mesh fallback output")
     }
 
     /// The buffer of the mesh fallback's indirect arguments, at least `size`
     /// bytes, as [`HostList::mesh_out`].
     pub(crate) fn mesh_plan(&self, size: u64) -> Option<ID3D12Resource> {
-        grown(&self.mesh_plan, size, |buffer| self.keep(buffer), "mesh fallback arguments")
+        self.mesh_buffer(&self.mesh_plan, size, "mesh fallback arguments")
+    }
+
+    /// [`HostList::mesh_out`] and [`HostList::mesh_plan`]: the list's
+    /// buffer in `slot` if it holds `size` bytes, else a kept one that does
+    /// ([`MESH_SPARE`]) or a new one, the smaller one retired until the
+    /// reset.
+    fn mesh_buffer(&self, slot: &Mutex<Option<CardScratch>>, size: u64, what: &str) -> Option<ID3D12Resource> {
+        let needed = size.max(64 << 10);
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = &*slot
+            && s.size >= needed
+        {
+            return Some(s.buffer.clone());
+        }
+        let prev = slot.as_ref().map_or(0, |s| s.size);
+        let made = match take_mesh_spare(needed) {
+            Some(kept) => kept,
+            None => {
+                let alloc = grown_size(prev, needed);
+                let buffer = host()?.uav_buffer(alloc)?;
+                name(&buffer, || format!("{what} {alloc:#x}"));
+                CardScratch::new(buffer, alloc)
+            }
+        };
+        let buffer = made.buffer.clone();
+        let old = slot.replace(made);
+        drop(slot);
+        if let Some(old) = old {
+            self.mesh_retired.lock().unwrap_or_else(|e| e.into_inner()).push(old);
+        }
+        Some(buffer)
+    }
+
+    /// Gives the list's mesh fallback buffers back ([`MESH_SPARE`]): only
+    /// once every submission of the list has run. Without the spare
+    /// (`VICTORY_MESH_SPARE_MB=0`) the list keeps them, as before.
+    pub(crate) fn give_mesh_buffers(&self) {
+        // (Retired ones are freed either way, as when the list kept them
+        // until its reset.)
+        let mut done = std::mem::take(&mut *self.mesh_retired.lock().unwrap_or_else(|e| e.into_inner()));
+        if mesh_spare_most().is_none() {
+            return;
+        }
+        done.extend(self.mesh_out.lock().unwrap_or_else(|e| e.into_inner()).take());
+        done.extend(self.mesh_plan.lock().unwrap_or_else(|e| e.into_inner()).take());
+        give_mesh_spare(done);
     }
 
     /// Where the next batch of clamped records goes: a device-local buffer
@@ -11669,39 +11820,41 @@ mod window_mode_tests {
     }
 }
 
-/// A list's scratch buffer in `slot` of at least `size` bytes (64 KiB at
-/// least): the one there, or one made now, twice as large as it or as
-/// large as asked, whichever is more; the one it replaces goes to `keep`
-/// (passes recorded earlier still use it).
-fn grown(
-    slot: &Mutex<Option<(ID3D12Resource, u64)>>,
-    size: u64,
-    keep: impl FnOnce(&ID3D12Resource),
-    what: &str,
-) -> Option<ID3D12Resource> {
-    let needed = size.max(64 << 10);
-    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((buffer, cap)) = &*slot
-        && *cap >= needed
-    {
-        return Some(buffer.clone());
-    }
-    let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-    let alloc = grown_size(prev, needed);
-    let buffer = host()?.uav_buffer(alloc)?;
-    name(&buffer, || format!("{what} {alloc:#x}"));
-    let old = slot.replace((buffer.clone(), alloc));
-    drop(slot);
-    if let Some((old, _)) = old {
-        keep(&old);
-    }
-    Some(buffer)
-}
-
 /// Bytes of a scratch buffer replacing one of `prev` bytes that holds
 /// `needed`: doubled, or as needed, in 64 KiB steps.
 fn grown_size(prev: u64, needed: u64) -> u64 {
     prev.saturating_mul(2).max(needed).next_multiple_of(64 << 10)
+}
+
+#[cfg(test)]
+mod mesh_spare_tests {
+    #[test]
+    fn the_smallest_kept_buffer_that_holds_it_is_taken() {
+        let mut spare = super::Spare::<u32>::new();
+        assert!(spare.give(1, 64 << 20, 256 << 20).is_none());
+        assert!(spare.give(2, 1 << 20, 256 << 20).is_none());
+        assert!(spare.give(3, 16 << 20, 256 << 20).is_none());
+        assert_eq!(spare.take_fit(2 << 20), Some(3));
+        assert_eq!(spare.take_fit(128 << 20), None);
+        assert_eq!(spare.take_fit(1), Some(2));
+        assert_eq!(spare.take_fit(1), Some(1));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn past_the_limit_a_buffer_comes_back() {
+        let mut spare = super::Spare::<u32>::new();
+        assert!(spare.give(1, 64 << 20, 100 << 20).is_none());
+        assert_eq!(spare.give(2, 64 << 20, 100 << 20), Some(2));
+    }
+
+    #[test]
+    fn the_spare_limit_reads_megabytes_and_zero_turns_it_off() {
+        assert_eq!(super::parse_spare_mb(None), Some(512 << 20));
+        assert_eq!(super::parse_spare_mb(Some("x")), Some(512 << 20));
+        assert_eq!(super::parse_spare_mb(Some(" 256 ")), Some(256 << 20));
+        assert_eq!(super::parse_spare_mb(Some("0")), None);
+    }
 }
 
 #[cfg(test)]
