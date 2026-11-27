@@ -2000,6 +2000,12 @@ mod tests {
             let Ok(host) = Host::new(warp) else {
                 continue;
             };
+            // A device without mesh shaders may still make the pipeline (vkd3d-proton on a
+            // GTX 1070 does) and have no DispatchMesh to run it with.
+            if !host.mesh_shaders() {
+                eprintln!("no mesh shaders on the {label} device; skipped");
+                continue;
+            }
             let Ok(root) = host.root_signature_for(&[
                 (&ms, D3D12_SHADER_VISIBILITY_MESH),
                 (&ps, D3D12_SHADER_VISIBILITY_PIXEL),

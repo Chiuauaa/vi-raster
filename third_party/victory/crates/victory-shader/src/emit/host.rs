@@ -539,12 +539,27 @@ impl Host {
 
     /// A mesh pipeline with the given root signature: the pipeline-state
     /// stream form, with the targets [`Host::pipeline_with`] would use.
+    /// Whether the device has mesh shaders (D3D12 options 7).
+    pub fn mesh_shaders(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: the query writes the structure of the given size.
+        let queried = unsafe {
+            self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut options).cast(), size_of_val(&options) as u32)
+        };
+        queried.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+    }
+
     pub fn mesh_pipeline_with(
         &self,
         root: &ID3D12RootSignature,
         ms: &[u8],
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
+        // Some devices without mesh shaders make the pipeline anyway and then have no
+        // DispatchMesh to run it (vkd3d-proton on a GTX 1070: a call through a null pointer).
+        if !self.mesh_shaders() {
+            return Err("the device has no mesh shaders".into());
+        }
         /// A stream subobject: its type, then its description, pointer-aligned.
         #[repr(C, align(8))]
         struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
