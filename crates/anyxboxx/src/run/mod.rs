@@ -186,9 +186,9 @@ pub fn run(args: &RunArgs, repo: Option<&Path>) -> Result<i32, RunError> {
     };
     let mut env = environment(args)?;
     let screen = display::screen_size();
-    if let Some((w, h)) =
-        display::fit_output(&mut env, screen, |name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
-    {
+    if let Some((w, h)) = display::fit_output(&mut env, args.console, screen, |name| {
+        std::env::var_os(name).is_some_and(|v| !v.is_empty())
+    }) {
         let (sw, sh) = screen.unwrap_or_default();
         eprintln!("anyxboxx: title output {w}x{h} (monitor {sw}x{sh}); --override VICTORY_OUTPUT=<mode> to change it");
     }

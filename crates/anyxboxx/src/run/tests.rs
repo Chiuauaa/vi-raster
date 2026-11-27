@@ -522,22 +522,52 @@ fn output_fits_the_largest_title_mode_inside_the_monitor() {
 
 #[test]
 fn output_is_fitted_only_when_nothing_asks_for_one() {
+    use super::Console;
     use super::display::{DISPLAY_MODE, OUTPUT, fit_output};
     let nothing = |_: &str| false;
     let mut env = Vec::new();
-    assert_eq!(fit_output(&mut env, Some((1280, 720)), nothing), Some((1280, 720)));
+    assert_eq!(
+        fit_output(&mut env, Console::SeriesX, Some((1280, 720)), nothing),
+        Some((1280, 720))
+    );
     let names: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.to_str().unwrap())).collect();
     assert_eq!(names, [(OUTPUT, "1280x720"), (DISPLAY_MODE, "1280x720")]);
 
     let mut asked = vec![(OUTPUT.to_string(), std::ffi::OsString::from("1920x1080"))];
-    assert_eq!(fit_output(&mut asked, Some((1280, 720)), nothing), None);
+    assert_eq!(fit_output(&mut asked, Console::SeriesX, Some((1280, 720)), nothing), None);
     assert_eq!(asked.len(), 1);
 
     let mut inherited = Vec::new();
-    assert_eq!(fit_output(&mut inherited, Some((1280, 720)), |n| n == DISPLAY_MODE), None);
+    assert_eq!(fit_output(&mut inherited, Console::SeriesX, Some((1280, 720)), |n| n == DISPLAY_MODE), None);
     assert!(inherited.is_empty());
 
     let mut unknown = Vec::new();
-    assert_eq!(fit_output(&mut unknown, None, nothing), None);
+    assert_eq!(fit_output(&mut unknown, Console::SeriesX, None, nothing), None);
     assert!(unknown.is_empty());
+}
+
+#[test]
+fn series_s_asks_for_its_upscaler_output_whatever_the_monitor_is() {
+    use super::Console;
+    use super::display::{DISPLAY_MODE, OUTPUT, SERIES_S_OUTPUT, fit_output, output_for};
+    // The shipping FidelityFX upscaler only has 1920x1080 tables: the Series S
+    // must ask for that size even on a smaller (or larger) monitor.
+    assert_eq!(SERIES_S_OUTPUT, (1920, 1080));
+    assert_eq!(output_for(Console::SeriesS, Some((1366, 768))), Some((1920, 1080)));
+    assert_eq!(output_for(Console::SeriesS, None), Some((1920, 1080)));
+    assert_eq!(output_for(Console::SeriesX, Some((1366, 768))), Some((1280, 720)));
+    assert_eq!(output_for(Console::SeriesX, None), None);
+
+    let nothing = |_: &str| false;
+    let mut env = Vec::new();
+    assert_eq!(
+        fit_output(&mut env, Console::SeriesS, Some((1366, 768)), nothing),
+        Some((1920, 1080))
+    );
+    let names: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.to_str().unwrap())).collect();
+    assert_eq!(names, [(OUTPUT, "1920x1080"), (DISPLAY_MODE, "1920x1080")]);
+
+    let mut asked = vec![(OUTPUT.to_string(), std::ffi::OsString::from("1280x720"))];
+    assert_eq!(fit_output(&mut asked, Console::SeriesS, Some((1366, 768)), nothing), None);
+    assert_eq!(asked.len(), 1, "an explicit output stays");
 }

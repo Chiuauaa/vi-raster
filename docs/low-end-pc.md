@@ -37,15 +37,18 @@ was 3.7 fps where Windows machines of the same class reach 20+. The hard disks a
 
 ```powershell
 anyxboxx run --game-dir <your package> --console series-s `
-  --override VICTORY_OUTPUT=1280x720 `
   --override VICTORY_DSTORAGE_HDD=1 `
   --override VICTORY_PORT_CONSTANTS=1
 ```
 
 - `--console series-s`: the title's Series S path (smaller render targets, 7,776 MiB of title memory instead of
   13.5 GiB).
-- `VICTORY_OUTPUT=1280x720`: the smallest output mode the title has; its upscaler then renders at 2/3 (about
-  853x480).
+- The output size is set for you, and on Series S it must stay 1920x1080: FidelityFX renders at 2/3 (1280x720)
+  and upscales to 1920x1080. The shipping `amd_fidelityfx_upscaler_xbox.dll` only carries the
+  fixed-resolution Quality shader tables for that maximum upscale size. Any other output (`VICTORY_OUTPUT`
+  1280x720 or 4K) logs `FSR_API_DEBUG_ERROR: Shipping FSR4 configuration mismatch: maxUpscaleSize must be
+  1920x1080; received ...` and later crashes with `0xC0000094` (divide by zero) in the title's upscaler code
+  (`+0x28f03e8`, runs of 27/11 at 720p and 4K). Do not override it on Series S.
 - `VICTORY_PORT_CONSTANTS=1`: the title's 185 MB constants heap opened in place (no 17 MB/frame upload, no
   ~6,000 constant fills a frame on the CPU). Off by default upstream: check the log and the picture.
 - Mesh-shader draws (foliage among them) go through the mesh fallback on Pascal (`VICTORY_MESH_FALLBACK`, on by
@@ -316,7 +319,7 @@ buffers) with how many were made and let go that second; every 10 s the slope of
 peak) and the target shapes holding the most bytes; and every target as it is made (size, format, bytes, how many
 of that shape alive and made).
 
-Next run: `--override VICTORY_MEMWATCH=1 --override VICTORY_OUTPUT=1280x720 --override VICTORY_CARD_BUFFERS_MB=512
+Next run: `--override VICTORY_MEMWATCH=1 --override VICTORY_OUTPUT=1920x1080 --override VICTORY_CARD_BUFFERS_MB=512
 --override VICTORY_TEXTURE_ROOM_PERCENT=60`. Any budget must keep room for the ~2,850 indirect executions a frame
 still dropped: they will add card memory once they draw.
 
