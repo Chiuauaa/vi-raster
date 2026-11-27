@@ -293,6 +293,15 @@ pub(super) fn pipeline(
         &state,
     );
     super::trace_making("mesh fallback draw", &shaders);
+    if super::trace_on() {
+        tracing::info!(
+            ?shaders,
+            vs = %victory_shader::emit::describe_signatures(&vs.dxil),
+            ps = %ps_dxil.map_or("none".into(), victory_shader::emit::describe_signatures),
+            groups = f.layout.max_primitives,
+            "pipeline trace: mesh fallback signatures"
+        );
+    }
     let made = if depth_bounds {
         graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &library_name)
     } else {

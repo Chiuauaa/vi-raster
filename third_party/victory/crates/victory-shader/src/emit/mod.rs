@@ -1136,6 +1136,30 @@ fn vertex_output_interpolation(
     Ok(())
 }
 
+/// A translated shader's input and output signatures in one line, for
+/// diagnostics (`VICTORY_PIPELINE_TRACE`): `NAME index @row.col+cols
+/// comp`, with `/sv<kind>` for system values. (`ISG1` and `OSG1` carry no
+/// interpolation modes.)
+pub fn describe_signatures(dxil: &[u8]) -> String {
+    let Ok(c) = Container::parse(dxil) else {
+        return "not a container".into();
+    };
+    let part = |four: FourCC| match c.part(four).map(|p| signature(p.data)) {
+        Some(Ok(elements)) => elements
+            .iter()
+            .map(|e| {
+                let row = e.row.map_or("-".to_string(), |r| r.to_string());
+                let sv = if e.kind != 0 { format!("/sv{}", e.kind) } else { String::new() };
+                format!("{}{} @{row}.{}+{} c{}{sv}", e.name, e.index, e.col, e.cols, e.comp)
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(Err(e)) => format!("unreadable: {e}"),
+        None => "none".into(),
+    };
+    format!("in [{}] out [{}]", part(FourCC::ISG1), part(FourCC::OSG1))
+}
+
 /// The rows of an `ISG1`/`OSG1` part.
 fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
@@ -3323,6 +3347,19 @@ mod barycentric_tests {
             let out = out.unwrap_or_else(|| panic!("no {name}{index} output: {outputs:?}"));
             assert_eq!((out.row, out.col, out.cols), (want.row, col, 2), "{out:?}");
         }
+    }
+
+    /// The trace's one-line signatures name each element's register and
+    /// columns.
+    #[test]
+    fn signatures_are_described_in_one_line() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let shader = without_barycentrics(|| pixel(&words, PERSP_CENTER)).unwrap();
+        let line = describe_signatures(&shader.dxil);
+        assert!(line.contains("VICTORYBARY0 @31.0+3 c9"), "{line}");
+        assert!(line.contains("out [SV_Target0 @0.0+4 c9/sv16]"), "{line}");
+        assert_eq!(describe_signatures(b"nope"), "not a container");
     }
 
     /// Without host barycentrics, a first half reads vertices 1 and 2 of
