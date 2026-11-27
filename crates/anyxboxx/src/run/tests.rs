@@ -350,7 +350,7 @@ fn pool_sizes_are_the_16_core_set_from_16_logical_cpus() {
             ("VICTORY_LAND_THREADS", "6"),
         ][..],
     );
-    for cpus in [7, 8, 15] {
+    for cpus in [8, 15] {
         assert_eq!(settings::pool_sizes(cpus), None, "{cpus}");
     }
     for cpus in [16, 20, 23] {
@@ -365,6 +365,21 @@ fn pool_sizes_are_the_16_core_set_from_16_logical_cpus() {
     );
     for cpus in [24, 32] {
         assert_eq!(settings::pool_sizes(cpus), huge, "{cpus}");
+    }
+}
+
+#[test]
+fn pool_sizes_shrink_below_8_logical_cpus() {
+    let small = Some(
+        &[
+            ("VICTORY_THIN_THREADS", "3"),
+            ("VICTORY_UNDER_THREADS", "2"),
+            ("VICTORY_LAND_THREADS", "2"),
+            ("VICTORY_PIPELINE_WORKERS", "1"),
+        ][..],
+    );
+    for cpus in [1, 4, 6, 7] {
+        assert_eq!(settings::pool_sizes(cpus), small, "{cpus}");
     }
 }
 

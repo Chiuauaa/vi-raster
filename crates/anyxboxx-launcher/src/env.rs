@@ -277,6 +277,17 @@ mod tests {
     }
 
     #[test]
+    fn windows_nvidia_env_takes_the_small_pools_under_8_logical_cpus() {
+        let dir = game_folder();
+        let nvidia = profile("windows-nvidia");
+        let four = build_env_with_cpus(dir.path(), &nvidia, &[], None, 4).expect("env");
+        assert_eq!(pools(&four), some(["3", "2", "2"]));
+        assert_eq!(value(&four, "VICTORY_PIPELINE_WORKERS").as_deref(), Some("1"));
+        let eight = build_env_with_cpus(dir.path(), &nvidia, &[], None, 8).expect("env");
+        assert_eq!(pools(&eight), some(["8", "6", "4"]));
+    }
+
+    #[test]
     fn other_profiles_ignore_the_cpu_count() {
         let dir = game_folder();
         let linux = profile("linux-amd");

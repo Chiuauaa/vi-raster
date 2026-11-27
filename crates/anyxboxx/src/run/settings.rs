@@ -79,13 +79,29 @@ const HUGE_POOLS: &[(&str, &str)] = &[
     ("VICTORY_LAND_THREADS", "8"),
 ];
 
+/// Below this many logical CPUs, the worker pools shrink to [`SMALL_POOLS`].
+pub const SMALL_CPU_THRESHOLD: usize = 8;
+
+/// The smaller pools, for CPUs with fewer than [`SMALL_CPU_THRESHOLD`] logical CPUs (a 4-core, 4-thread desktop
+/// CPU such as a Core i3-8100). `TUNED`'s 8/6/4 pools plus 3 pipeline workers are 21 busy threads of ours beside the
+/// title's own; on 4 logical CPUs they take turns with the title's main and render threads. Sized as the 8-core set
+/// scaled to the CPU, never under one thread per pool. Not measured yet (no such machine has run the game).
+const SMALL_POOLS: &[(&str, &str)] = &[
+    ("VICTORY_THIN_THREADS", "3"),
+    ("VICTORY_UNDER_THREADS", "2"),
+    ("VICTORY_LAND_THREADS", "2"),
+    ("VICTORY_PIPELINE_WORKERS", "1"),
+];
+
 /// The worker-pool sizes to apply over `TUNED` for a CPU with `logical_cpus` logical CPUs, or `None` to keep the
 /// 8-core sizes.
 pub fn pool_sizes(logical_cpus: usize) -> Option<&'static [(&'static str, &'static str)]> {
     if logical_cpus >= HUGE_CPU_THRESHOLD {
         Some(HUGE_POOLS)
+    } else if logical_cpus >= BIG_CPU_THRESHOLD {
+        Some(BIG_POOLS)
     } else {
-        (logical_cpus >= BIG_CPU_THRESHOLD).then_some(BIG_POOLS)
+        (logical_cpus < SMALL_CPU_THRESHOLD).then_some(SMALL_POOLS)
     }
 }
 
