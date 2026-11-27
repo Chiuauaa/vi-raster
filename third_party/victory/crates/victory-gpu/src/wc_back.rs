@@ -15,6 +15,18 @@
 //! itself from martindevbr/VItoria-Spark; its `VICTORY_SKIP_WC_COMPARE`
 //! (which skips the card's compare too) is not ported: a device removal was
 //! reported with it.
+//!
+//! `VICTORY_SKIP_WC_BACK=2` (also off by default) goes further, as
+//! itzwayago/VIctory-Tux's `VICTORY_WC_NO_BACK=1` does: a card copy of at
+//! least `VICTORY_SKIP_WC_BACK_MIN_KB` (1024 unless set; 64 in VIctory-Tux's
+//! launcher) lying wholly in write-combining memory keeps what shaders write
+//! without the snapshot, the card's hash and compare, or the fetch: nothing
+//! is deferred for it at all (`Shadow::gpu_writes`). Smaller copies and the
+//! rest are as with `1`. Measured by VIctory-Tux (RTX 2060 SUPER 8 GB,
+//! i5-11400F, Proton + vkd3d-proton, with its async texture read-backs and
+//! other changes): copy-back 24.7 -> 6.1-12.3 ms a frame, no device lost in
+//! its runs. Not measured on this tree; same caveat as `1`, and the card's
+//! compare is skipped as in M1LK's `VICTORY_SKIP_WC_COMPARE` (see above).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -34,10 +46,68 @@ static SKIPPED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// The console's write-combining protection bit.
 const WRITE_COMBINE: u32 = 0x400;
 
+/// `VICTORY_SKIP_WC_BACK`: 0 off, 1 the fetch skipped, 2 also nothing
+/// deferred for large copies ([`skip_whole`]).
+fn mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(std::env::var("VICTORY_SKIP_WC_BACK").ok().as_deref()))
+}
+
+/// [`mode`] of the switch's value: `1` and `2`, anything else off.
+fn parse_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+/// The smallest copy [`skip_whole`] leaves alone, in bytes
+/// (`VICTORY_SKIP_WC_BACK_MIN_KB`, 1024 KiB unless set).
+fn whole_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_WC_BACK_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1024)
+            .saturating_mul(1024)
+    })
+}
+
+/// With `VICTORY_SKIP_WC_BACK=2`: whether shader writes into the card copy of
+/// `[at, at + len)` are left on the card with nothing deferred (no snapshot,
+/// compare or fetch): a copy of [`whole_min`] bytes or more wholly inside one
+/// write-combining reservation. Asked once per copy (`Shadow::gpu_writes`
+/// keeps the answer).
+pub(crate) fn skip_whole(at: usize, len: usize) -> bool {
+    if mode() != 2 || len < whole_min() {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let whole = all_wc_in(&RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()), &[(at, end)]);
+    if whole {
+        let n = WHOLE[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let b = WHOLE[1].fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+        if n.is_power_of_two() {
+            tracing::info!(
+                "VICTORY_SKIP_WC_BACK=2: {n} card copies ({} MB) of write-combining memory keep what shaders write, nothing compared",
+                b >> 20
+            );
+        }
+    }
+    whole
+}
+
+/// Copies [`skip_whole`] said yes to: count and bytes.
+static WHOLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_SKIP_WC_BACK").is_some_and(|v| v == "1");
+        let on = mode() != 0;
         if on {
             tracing::warn!(
                 "VICTORY_SKIP_WC_BACK=1: shader writes to write-combining title memory are NOT copied back (experiment)"
@@ -120,6 +190,15 @@ mod tests {
         let m = map(&[(0x1000, 0x1000, 0x400 | 4)]);
         assert!(all_wc_in(&m, &[(0x1000, 0x2000)]));
         assert!(all_wc_in(&m, &[(0x1800, 0x1900)]));
+    }
+
+    #[test]
+    fn the_switch_has_two_modes() {
+        assert_eq!(super::parse_mode(None), 0);
+        assert_eq!(super::parse_mode(Some("0")), 0);
+        assert_eq!(super::parse_mode(Some("1")), 1);
+        assert_eq!(super::parse_mode(Some(" 2 ")), 2);
+        assert_eq!(super::parse_mode(Some("3")), 0);
     }
 
     #[test]

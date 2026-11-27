@@ -353,7 +353,13 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
-    let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
+    let writer = if rip >= base && rip < base + size {
+        format!("title+{:#x}", rip - base)
+    } else if rip != 0 {
+        module_place(rip).unwrap_or_else(|| format!("{rip:#x} (not the title's)"))
+    } else {
+        "not known (no fault on its block)".into()
+    };
     {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(writer.clone()).or_default() += 1;
@@ -368,40 +374,114 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
 }
 
-/// The runtime's own `memcpy` and `memmove` ([`import`]).
-static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// `module+offset` for an address outside the title's image, where a module
+/// holds it: a writer the stores missed in a host or CRT DLL is named
+/// (from itzwayago/VIctory-Tux).
+fn module_place(address: usize) -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW,
+    };
+    const FLAGS: u32 = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    let mut module = std::ptr::null_mut();
+    let mut name = [0u16; 512];
+    // SAFETY: a plain module query on a code address; the name buffer is ours.
+    let n = unsafe {
+        if GetModuleHandleExW(FLAGS, address as *const u16, &mut module) == 0 {
+            return None;
+        }
+        GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32)
+    } as usize;
+    let path = String::from_utf16_lossy(&name[..n.min(name.len())]);
+    let file = path.rsplit(['\\', '/']).next().filter(|s| !s.is_empty())?;
+    Some(format!("{file}+{:#x}", address.saturating_sub(module as usize)))
+}
+
+/// The runtime's own `memcpy`, `memmove`, `memcpy_s`, `memmove_s`,
+/// `RtlCopyMemory` and `RtlMoveMemory` ([`import`]).
+static REAL: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
 
 /// Since the last line: the title's copies into the marked heap, records they marked.
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the title's import of `name` (bound to `address`) is bound to: with
-/// the switch, its `memcpy` and `memmove` mark the view records they copy
-/// into the heap (the fallback of run port2-2 found ~250 view records a
-/// frame on 16 pages that the six stores had not told of, the last writers
-/// of their blocks the runtime's `memcpy` among them).
+/// the switch, its memory copies mark the view records they copy into the
+/// heap (the fallback of run port2-2 found ~250 view records a frame on 16
+/// pages that the six stores had not told of, the last writers of their
+/// blocks the runtime's `memcpy` among them). Besides `memcpy` and `memmove`,
+/// the checked `_s` forms and `RtlCopyMemory`/`RtlMoveMemory` (also when
+/// asked for through `GetProcAddress`, victory-hle `kernel.rs`): under Wine
+/// the writers left after the first two were those (itzwayago/VIctory-Tux,
+/// RTX 2060 SUPER / i5-11400F, Proton-CachyOS: desc heap sync 15.1 -> 3.4 ms
+/// a frame, 0.00 records missed a frame). The first address noted for a name
+/// is kept: a second resolve of it (by `GetProcAddress`) is not wrapped twice.
 pub fn import(name: &str, address: usize) -> usize {
     let (which, ours) = match name {
         "memcpy" => (0, copy as *const () as usize),
         "memmove" => (1, shift as *const () as usize),
+        "memcpy_s" => (2, copy_s as *const () as usize),
+        "memmove_s" => (3, shift_s as *const () as usize),
+        "RtlCopyMemory" => (4, rtl_copy as *const () as usize),
+        "RtlMoveMemory" => (5, rtl_move as *const () as usize),
         _ => return address,
     };
-    if !on() {
+    if !on() || address == 0 || address == ours {
         return address;
     }
-    REAL[which].store(address, Relaxed);
+    let _ = REAL[which].compare_exchange(0, address, Release, Relaxed);
     ours
 }
 
 type Copy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize) -> *mut u8;
+type CopyS = unsafe extern "system-unwind" fn(*mut u8, usize, *const u8, usize) -> i32;
+type RtlCopy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize);
 
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the title's copy, by the function it asked for.
-    unsafe { copied(to, from, n, REAL[0].load(Relaxed)) }
+    unsafe { copied(to, from, n, REAL[0].load(Acquire)) }
 }
 
 unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: as above.
-    unsafe { copied(to, from, n, REAL[1].load(Relaxed)) }
+    unsafe { copied(to, from, n, REAL[1].load(Acquire)) }
+}
+
+unsafe extern "system-unwind" fn copy_s(to: *mut u8, size: usize, from: *const u8, n: usize) -> i32 {
+    // SAFETY: the host's `memcpy_s`, noted by `import` before the title called it.
+    let real: CopyS = unsafe { std::mem::transmute(REAL[2].load(Acquire)) };
+    // SAFETY: the title's arguments, as it passed them.
+    let rc = unsafe { real(to, size, from, n) };
+    if rc == 0 {
+        mark_copied_range(to, n);
+    }
+    rc
+}
+
+unsafe extern "system-unwind" fn shift_s(to: *mut u8, size: usize, from: *const u8, n: usize) -> i32 {
+    // SAFETY: as in `copy_s`, the host's `memmove_s`.
+    let real: CopyS = unsafe { std::mem::transmute(REAL[3].load(Acquire)) };
+    // SAFETY: as above.
+    let rc = unsafe { real(to, size, from, n) };
+    if rc == 0 {
+        mark_copied_range(to, n);
+    }
+    rc
+}
+
+unsafe extern "system-unwind" fn rtl_copy(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: as in `copy_s`, the host's `RtlCopyMemory`.
+    let real: RtlCopy = unsafe { std::mem::transmute(REAL[4].load(Acquire)) };
+    // SAFETY: as above.
+    unsafe { real(to, from, n) };
+    mark_copied_range(to, n);
+}
+
+unsafe extern "system-unwind" fn rtl_move(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: as in `copy_s`, the host's `RtlMoveMemory`.
+    let real: RtlCopy = unsafe { std::mem::transmute(REAL[5].load(Acquire)) };
+    // SAFETY: as above.
+    unsafe { real(to, from, n) };
+    mark_copied_range(to, n);
 }
 
 /// # Safety
@@ -412,28 +492,44 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let real: Copy = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
+    mark_copied_range(to, n);
+    out
+}
+
+/// After a copy of `n` bytes to `to`: each slot of the marked heap the copy
+/// wrote a byte of ([`slots_touched`]) that now holds a view record is marked.
+#[inline]
+fn mark_copied_range(to: *mut u8, n: usize) {
     let len = MARKS.len.load(Acquire);
-    if len != 0 && n >= 4 {
-        let start = MARKS.start.load(Relaxed);
-        let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
-        if lo < hi {
-            COPIES[0].fetch_add(1, Relaxed);
-            // Each slot whose first word now lies in the copy and is a view's.
-            let mut slot = (lo - start).div_ceil(32);
-            let mut marked = 0;
-            while start + slot * 32 + 4 <= hi {
-                let at = start + slot * 32;
-                // SAFETY: just written by the copy, inside the heap.
-                if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
-                    mark_slot(slot as usize);
-                    marked += 1;
-                }
-                slot += 1;
-            }
-            COPIES[1].fetch_add(marked, Relaxed);
+    if len == 0 || n == 0 {
+        return;
+    }
+    let start = MARKS.start.load(Relaxed);
+    let (lo, hi) = ((to as u64).max(start), (to as u64).saturating_add(n as u64).min(start + len));
+    if lo >= hi {
+        return;
+    }
+    COPIES[0].fetch_add(1, Relaxed);
+    let mut marked = 0;
+    for slot in slots_touched(len, lo - start, hi - start) {
+        let at = start + slot * 32;
+        // SAFETY: inside the heap (`slots_touched`); the copy wrote at least
+        // one of the slot's bytes.
+        if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
+            mark_slot(slot as usize);
+            marked += 1;
         }
     }
-    out
+    COPIES[1].fetch_add(marked, Relaxed);
+}
+
+/// The slots of a heap `len` bytes long that a copy over its bytes
+/// `[lo, hi)` writes into and whose first word (a view record's tag) lies in
+/// the heap: also the slot the copy begins in, since a copy may rewrite a
+/// record's later words (its address, its size) and leave the tag as it was
+/// (from itzwayago/VIctory-Tux; before, only slots whose tag the copy wrote).
+fn slots_touched(len: u64, lo: u64, hi: u64) -> std::ops::Range<u64> {
+    lo / 32..hi.div_ceil(32).min(len.saturating_sub(4) / 32 + 1).max(lo / 32)
 }
 
 /// The title's own `memcpy`, whose calls in the frame allocator's two table
@@ -565,6 +661,17 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy into a record marks the slot it begins in, and none whose tag
+    /// lies past the heap.
+    #[test]
+    fn a_copy_into_a_record_marks_the_slot_it_begins_in() {
+        assert_eq!(slots_touched(1024, 64, 128), 2..4);
+        assert_eq!(slots_touched(1024, 72, 96), 2..3);
+        assert_eq!(slots_touched(1024, 48, 72), 1..3);
+        assert_eq!(slots_touched(1024, 1023, 1024), 31..32);
+        assert_eq!(slots_touched(1026, 1024, 1026), 32..32);
+    }
 
     /// The marked heap is one for the process: its tests one at a time.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());

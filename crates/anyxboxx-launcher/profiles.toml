@@ -112,10 +112,23 @@ VICTORY_PIPELINE_WAIT_MS = "50"
 # No fixed VICTORY_TEXTURE_BUDGET_MB: it replaces the check against the card's budget, and with the render
 # targets a fixed 4 GB would overfill an 8 GB card (spill into RAM costs more over PCIe 3.0).
 VICTORY_TEXTURE_NO_WAIT = "1"
-VICTORY_CARD_BUFFERS_MIN_MB = "1"
-# The launcher's 8 GB preset (RTX 5060 8 GB, PCIe 5.0) with textures stopping at 80 % instead of 85.
-VICTORY_CARD_BUFFERS_MB = "512"
+# Card buffer copies from 256 KiB, up to 1 GiB: measured by itzwayago/VIctory-Tux on an RTX 2060 SUPER 8 GB
+# (PCIe 3.0, BAR1 256 MiB) / i5-11400F under Proton, not on Pascal/i3 (0 refused; 64 KiB flooded the budget).
+VICTORY_CARD_BUFFERS_MIN_KB = "256"
+VICTORY_CARD_BUFFERS_MB = "1024"
+# Textures stop at 80 % of the card's budget for PCIe 3.0. Unmeasured.
 VICTORY_TEXTURE_ROOM_PERCENT = "80"
+# Textures of 2048x2048 or more start one level down on the card: VIctory-Tux's 8 GB profile (measured there,
+# not on Pascal/i3: no textures refused for room, ~7.8 -> ~7.2 GB of card memory). Override with 0 to turn off.
+VICTORY_TEXTURE_MIP_DROP = "1"
+VICTORY_TEXTURE_MIP_DROP_MIN_SIZE = "2048"
+# No wait for new memory to be resident (Vulkan has none; 52 s of waits in VIctory-Tux's Wine runs).
+VICTORY_WAIT_RESIDENT = "0"
+# Renderer port 2 with Wine's CRT/ntdll copy functions wrapped: desc heap sync 15.1 -> 3.4 ms a frame
+# (VIctory-Tux, RTX 2060 SUPER / i5-11400F Linux, not on Pascal/i3).
+VICTORY_PORT_DESCRIPTORS = "1"
+# Texture read-backs tiled into title memory on a thread of their own (VIctory-Tux's default; copy-back cut).
+VICTORY_TEXBACK_ASYNC = "1"
 # 16 GB of RAM: idle window copies capped under memory pressure, fewer spare snapshots. Unmeasured.
 VICTORY_WINDOW_BUDGET_MB = "1024"
 VICTORY_SNAPSHOT_POOL = "64"

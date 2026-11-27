@@ -29,8 +29,29 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride (2048 at most).
+pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
+/// Bit shift of the raw-view start bias (0, 4, 8 or 12 bytes past the 16-byte
+/// floor the host view begins at) in a [`SLOT_STRIDES`] dword
+/// (`VICTORY_SLOT_BIAS=1`; 0 without it).
+pub const VIEW_BIAS_SHIFT: u32 = 24;
+/// Mask of that bias in a [`SLOT_STRIDES`] dword.
+pub const VIEW_BIAS_MASK: u32 = 0xF << VIEW_BIAS_SHIFT;
+
+/// Whether a raw or structured buffer view that begins on a dword but off
+/// 16 bytes is made at its 16-byte floor on its buffer's copy, with the
+/// bytes past the floor in bits 24..27 of its [`SLOT_STRIDES`] /
+/// [`SLOT_TABLE_STRIDES`] dword, which translated shaders add to their
+/// offsets (`VICTORY_SLOT_BIAS=1`, off unless set). Without it such a view
+/// gets a copy of its own bytes (victory-gpu `shadow::exact`): a buffer made
+/// under one lock and refreshed every frame. From itzwayago/VIctory-Tux
+/// (with its `tbuffer_load_format` fix, 2936f3c), measured there on an RTX
+/// 2060 SUPER / i5-11400F under Proton: views off their copy's elements
+/// 1,984 -> 1.3 a frame, the card's hash/compare passes 187/363 -> 12/56.
+pub fn slot_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_BIAS").is_some_and(|v| v == "1"))
+}
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)

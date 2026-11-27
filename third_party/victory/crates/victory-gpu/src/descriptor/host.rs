@@ -60,14 +60,14 @@ impl Slots {
         out
     }
 
-    /// One part of a round-robin scan. The pattern repeats at every word boundary.
-    fn part<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
-        const { assert!(PARTS > 0 && u64::BITS % PARTS == 0) };
-        if part >= PARTS {
+    /// One of `parts` (a power of two up to 64) parts of a round-robin scan.
+    /// The pattern repeats at every word boundary.
+    fn part_of(&self, part: u32, parts: u32) -> Vec<u32> {
+        if parts == 0 || !parts.is_power_of_two() || parts > u64::BITS || part >= parts {
             return Vec::new();
         }
         let mask = (part..u64::BITS)
-            .step_by(PARTS as usize)
+            .step_by(parts as usize)
             .fold(0, |mask, bit| mask | (1 << bit));
         self.all(mask)
     }
@@ -1473,6 +1473,17 @@ fn view_home(
     // even if the latter lookup comes before the title creates its view heap.
     if stride > 0 {
         probe_view_limit();
+    }
+    // `VICTORY_SLOT_BIAS=1`: a raw or dword-structured view that begins on a
+    // dword stays on its buffer's copy, made at its 16-byte floor
+    // (`raw_window_biased`), instead of a copy of its own bytes.
+    if slot_bias_on()
+        && ((raw && format == DXGI_FORMAT_R32_TYPELESS.0 as u32 && stride == 0)
+            || (format == DXGI_FORMAT_UNKNOWN.0 as u32 && stride > 0 && stride <= 2048 && stride.is_multiple_of(4)))
+        && offset.is_multiple_of(4)
+        && len.is_multiple_of(4)
+    {
+        return shadow;
     }
     let has_raw_twins = victory_shader::emit::raw_views() != 0 || !structured_raw();
     if !off_elements(offset, stride, raw, element, has_raw_twins) {
@@ -2916,10 +2927,10 @@ impl HostHeap {
         self.buffers.all(u64::MAX)
     }
 
-    /// Of [`HostHeap::buffer_slots`], those of one of `PARTS` parts: every
-    /// slot is in the same part each time.
-    pub(crate) fn buffer_slots_of<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
-        self.buffers.part::<PARTS>(part)
+    /// Of [`HostHeap::buffer_slots`], those of one of `parts` (a power of two
+    /// up to 64) parts: every slot is in the same part each time.
+    pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
+        self.buffers.part_of(part, parts)
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -3018,7 +3029,11 @@ impl HostHeap {
             }
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
-        self.write_stride(index, stride.unwrap_or(0) | kind);
+        // `VICTORY_SLOT_BIAS=1`: the bias of the host view the slot shows
+        // stays until the slot is made again (it may go on showing it:
+        // `keep_views`, `show_new_later`).
+        let kept_bias = if view.is_some() && slot_bias_on() { self.stride_bias(index) } else { 0 };
+        self.write_stride(index, stride.unwrap_or(0) | kind | kept_bias);
         if let Some((_, _, data)) = &self.strides {
             write_view_address(*data, index, view);
         }
@@ -3045,6 +3060,19 @@ impl HostHeap {
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
+    }
+
+    /// The bias bits ([`bias_bits`]) of the word slot `index` has in the
+    /// host's strides table now; 0 without the table.
+    fn stride_bias(&self, index: u32) -> u32 {
+        match &self.strides {
+            Some((_, _, data)) if index < victory_shader::emit::SLOT_STRIDES_COUNT => {
+                // SAFETY: inside the mapping, as in `write_stride`.
+                let word = unsafe { (*data as *const u32).add(index as usize).read_volatile() };
+                word & victory_shader::emit::VIEW_BIAS_MASK
+            }
+            _ => 0,
         }
     }
 
@@ -3099,13 +3127,17 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let made = make_twinned_biased(view, self.at(index), self.twin(index));
+        let (kept, bias) = match made {
+            Some((kept, bias)) => (Some(kept), bias),
+            None => (None, 0),
+        };
         if kept.is_none() {
             null_for(view, self.at(index));
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        self.write_stride(index, if kept.is_some() { view_stride_word(view) | bias_bits(bias) } else { 0 });
         self.keep(index, kept.flatten());
     }
 
@@ -3137,8 +3169,8 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let stride_word = view_stride_word(&view);
+                let (kept, bias) = make_twinned_biased(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let stride_word = view_stride_word(&view) | bias_bits(bias);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3713,11 +3745,20 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let made = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned_biased(&view, self.at(index), self.twin(index))
             };
+            let (kept, bias) = match made {
+                Some((kept, bias)) => (Some(kept), bias),
+                None => (None, 0),
+            };
+            // `VICTORY_SLOT_BIAS=1`: the slot's word as `note_buffer` wrote
+            // it, with the bias the view was made with.
+            if kept.is_some() && !self.sampler && slot_bias_on() {
+                self.write_stride(index, view_stride_word(&view) | bias_bits(bias));
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -4092,6 +4133,59 @@ fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, 
         .flatten()
 }
 
+/// `VICTORY_SLOT_BIAS=1` ([`victory_shader::emit::slot_bias_on`]).
+fn slot_bias_on() -> bool {
+    victory_shader::emit::slot_bias_on()
+}
+
+/// As [`raw_window`] for a raw view (`raw`, dwords) or a structured one of
+/// whole dwords, from any dword: the window starts at the 16-byte floor, and
+/// the bytes past it (0, 4, 8 or 12) come third, for the slot's word
+/// ([`bias_bits`]). From itzwayago/VIctory-Tux (`VICTORY_SLOT_BIAS=1`).
+fn raw_window_biased(offset: u64, first: u64, count: u32, stride: u32, raw: bool) -> Option<(u64, u32, u32)> {
+    let unit = if raw {
+        4u64
+    } else if stride > 0 && stride.is_multiple_of(4) {
+        u64::from(stride)
+    } else {
+        return None;
+    };
+    let start = first.checked_mul(unit)?.checked_add(offset)?;
+    let bytes = u64::from(count).checked_mul(unit)?;
+    if !start.is_multiple_of(4) || !bytes.is_multiple_of(4) {
+        return None;
+    }
+    let floor = start & !15;
+    let bias = (start - floor) as u32;
+    let total = bytes.checked_add(u64::from(bias))?;
+    let dwords = u32::try_from(total / 4).ok()?;
+    Some((floor / 4, dwords, bias))
+}
+
+/// The bias bits of a slot's word ([`victory_shader::emit::VIEW_BIAS_SHIFT`]).
+fn bias_bits(bias: u32) -> u32 {
+    (bias & 0xF) << victory_shader::emit::VIEW_BIAS_SHIFT
+}
+
+thread_local! {
+    /// The bias of the buffer view this thread's last [`buffer_srv`] or
+    /// [`buffer_uav`] made ([`make_twinned_biased`]).
+    static MADE_BIAS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`make_twinned`], with the bias its buffer view was made with (0 unless
+/// [`slot_bias_on`]): the slot's word must carry it.
+fn make_twinned_biased(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<(Kept, u32)> {
+    MADE_BIAS.set(0);
+    let kept = make_twinned(view, at, twin);
+    let bias = MADE_BIAS.replace(0);
+    kept.map(|k| (k, bias))
+}
+
 /// Whether the host accepts a buffer view with these fields of a buffer of
 /// `width` bytes. It removes the device for one it does not (view creation
 /// returns nothing), and the console is laxer: the title's heap holds
@@ -4213,13 +4307,26 @@ fn buffer_srv(
         (shadow, offset) = (home, 0);
         own.FirstElement = 0;
     }
-    // A structured view as a raw view of the same bytes (see `raw_window`).
+    // A structured view as a raw view of the same bytes (see `raw_window`);
+    // with `VICTORY_SLOT_BIAS=1` raw ones too, from their 16-byte floor.
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
-    let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
-        .then(|| raw_window(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride))
-        .flatten();
-    if let Some((first, count)) = window {
+    let is_raw = structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    let window = if slot_bias_on()
+        && ((desc.Format == DXGI_FORMAT_UNKNOWN
+            && structured.StructureByteStride > 0
+            && structured.StructureByteStride <= 2048)
+            || (is_raw && desc.Format == DXGI_FORMAT_R32_TYPELESS && structured.StructureByteStride == 0))
+    {
+        raw_window_biased(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride, is_raw)
+    } else {
+        (desc.Format == DXGI_FORMAT_UNKNOWN)
+            .then(|| raw_window(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride))
+            .flatten()
+            .map(|(first, count)| (first, count, 0))
+    };
+    let bias = window.map_or(0, |(_, _, bias)| bias);
+    if let Some((first, count, _)) = window {
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
         desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
             FirstElement: first,
@@ -4284,7 +4391,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && bias == 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4292,6 +4399,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
+    MADE_BIAS.set(bias);
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -4346,11 +4454,22 @@ fn buffer_uav(
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
     let offset = shadow.offset(address);
-    // A structured view as a raw view of the same bytes (see `raw_window`).
-    let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
-        .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
-        .flatten();
-    if let Some((first, count)) = window {
+    // A structured view as a raw view of the same bytes (see `raw_window`);
+    // with `VICTORY_SLOT_BIAS=1` raw ones too, from their 16-byte floor.
+    let is_raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+    let window = if slot_bias_on()
+        && ((desc.Format == DXGI_FORMAT_UNKNOWN && buffer.StructureByteStride > 0 && buffer.StructureByteStride <= 2048)
+            || (is_raw && desc.Format == DXGI_FORMAT_R32_TYPELESS && buffer.StructureByteStride == 0))
+    {
+        raw_window_biased(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride, is_raw)
+    } else {
+        (desc.Format == DXGI_FORMAT_UNKNOWN)
+            .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
+            .flatten()
+            .map(|(first, count)| (first, count, 0))
+    };
+    let bias = window.map_or(0, |(_, _, bias)| bias);
+    if let Some((first, count, _)) = window {
         buffer.FirstElement = first;
         buffer.NumElements = count;
         buffer.StructureByteStride = 0;
@@ -4408,7 +4527,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && bias == 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4416,6 +4535,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
+    MADE_BIAS.set(bias);
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -5825,6 +5945,22 @@ mod tests {
     /// Views that begin where no host view can: raw ones off 16 bytes,
     /// structured ones off their elements (and off 16 bytes, where they are
     /// made raw), typed ones off theirs.
+    /// `VICTORY_SLOT_BIAS=1`: a raw or dword-structured view from any dword
+    /// is made from its 16-byte floor, the bytes past it its bias; one off a
+    /// dword, or of elements that are no whole dwords, is not.
+    #[test]
+    fn biased_windows_start_at_the_16_byte_floor() {
+        // the colour table bakes' parameter block: raw, 8 bytes in, 128 bytes
+        assert_eq!(raw_window_biased(8, 0, 32, 0, true), Some((0, 34, 8)));
+        assert_eq!(raw_window_biased(0, 4, 4, 0, true), Some((4, 4, 0)));
+        // a structured view of 12-byte elements at 36: floor 32, bias 4
+        assert_eq!(raw_window_biased(0, 3, 2, 12, false), Some((8, 7, 4)));
+        assert_eq!(raw_window_biased(2, 0, 4, 0, true), None);
+        assert_eq!(raw_window_biased(0, 1, 1, 6, false), None);
+        assert_eq!(bias_bits(12), 12 << victory_shader::emit::VIEW_BIAS_SHIFT);
+        assert_eq!(bias_bits(12) & victory_shader::emit::VIEW_STRIDE_BITS, 0);
+    }
+
     #[test]
     fn views_off_their_elements_are_told() {
         // the colour table bakes' parameter block: raw, 8 bytes into its window

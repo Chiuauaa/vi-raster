@@ -1372,6 +1372,66 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Top levels left out of host copies of large placed textures
+/// (`VICTORY_TEXTURE_MIP_DROP=0..3`, 0 unless set: off). Only textures whose
+/// width and height are both at least `VICTORY_TEXTURE_MIP_DROP_MIN_SIZE`
+/// (2048 unless set) are cut, so faces, the interface and smaller maps keep
+/// every level. Their host copies start at that level as with
+/// [`held_only`] (whose machinery shows them: views start lower, `from_base`),
+/// and a view of a larger level does not make them whole again. Only with
+/// [`held_only`] on (its default). From itzwayago/VIctory-Tux, where 1 with
+/// 2048 is its 8 GB profile: 0 textures refused for room ("no-room") and
+/// steady card memory ~7.8 -> ~7.2 GB on an RTX 2060 SUPER 8 GB under
+/// Proton, clean daylight and indoor pictures by its account.
+#[cfg(windows)]
+pub(crate) fn texture_mip_drop() -> u32 {
+    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
+        let drop = parse_mip_drop(std::env::var("VICTORY_TEXTURE_MIP_DROP").ok().as_deref());
+        if drop > 0 {
+            tracing::info!(
+                mip_drop = drop,
+                min_size = mip_drop_min_size(),
+                held_levels = held_only(),
+                "texture mip drop: host copies of large placed textures start down levels (VICTORY_TEXTURE_MIP_DROP)"
+            );
+        }
+        if held_only() { drop } else { 0 }
+    })
+}
+
+/// `VICTORY_TEXTURE_MIP_DROP`'s levels: 0 unless a number, at most 3.
+fn parse_mip_drop(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(3)
+}
+
+#[cfg(windows)]
+fn mip_drop_min_size() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2048)
+    })
+}
+
+/// The level a host copy of `desc` starts at by [`texture_mip_drop`] (0: whole).
+#[cfg(windows)]
+fn mip_drop_base(desc: &ResourceDesc) -> u32 {
+    mip_drop_base_with(desc, texture_mip_drop(), mip_drop_min_size())
+}
+
+/// [`mip_drop_base`] with `drop` levels for textures of `min_size` or more
+/// on each side; at least two levels stay.
+#[cfg(windows)]
+fn mip_drop_base_with(desc: &ResourceDesc, drop: u32, min_size: u64) -> u32 {
+    if drop == 0 || desc.width < min_size || u64::from(desc.height) < min_size {
+        return 0;
+    }
+    base_level(desc, drop.min(u32::from(desc.mip_levels).saturating_sub(2)))
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -1394,7 +1454,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0 || host.base <= base_level(&r.desc, first).max(mip_drop_base(&r.desc)) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1592,7 +1652,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        // Top levels left out of a large one (`VICTORY_TEXTURE_MIP_DROP`).
+        let dropped = if shape_fits && r.host.placed.load(Relaxed) && alias_of(this).is_none() {
+            mip_drop_base(&r.desc)
+        } else {
+            0
+        };
+        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && dropped == 0 {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1617,17 +1683,19 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
-        let mut base = 0;
+        let mut base = dropped;
         let mut prefill = None;
         if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
-                base = base_level(&r.desc, first);
+                base = base_level(&r.desc, first).max(dropped);
             }
-            // The store has its larger levels: made whole at once.
+            // The store has its larger levels: made whole at once (unless
+            // levels are dropped).
             if base > 0
+                && dropped == 0
                 && tiled.is_none()
                 && let Some(found) = stored_levels(r, first)
             {
@@ -3385,6 +3453,16 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// `VICTORY_TEXTURE_MIP_DROP` is off unless a number, and drops at most
+    /// three levels.
+    #[test]
+    fn mip_drop_is_off_unless_asked_and_at_most_three_levels() {
+        assert_eq!(parse_mip_drop(None), 0);
+        assert_eq!(parse_mip_drop(Some("x")), 0);
+        assert_eq!(parse_mip_drop(Some(" 1 ")), 1);
+        assert_eq!(parse_mip_drop(Some("7")), 3);
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

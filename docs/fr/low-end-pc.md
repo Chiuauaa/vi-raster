@@ -29,6 +29,7 @@ si le titre tient.
 | Décodeur des instructions console réécrit d'après les encodages Intel et AMD (copie GPL-2.0 de XCL retirée) ; corrige une boucle `clzero` reconnue sur un `cmp` sans rax, et les boucles derrière un préfixe de segment | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 tests unitaires ; mêmes réponses que l'ancien décodeur sur 3 millions d'entrées générées, hors ces deux corrections |
 | Mémoire du titre sans copie sous Wine/vkd3d-proton, sur demande : les vues du pool de pages ouvertes en place à travers une vue à nous (`VICTORY_INPLACE_VIEWS=1`, avec `VICTORY_INPLACE=1` ou `2`) ; désactivé dans tous les profils | `third_party/victory/crates/victory-gpu/src/inplace/wine.rs`, `inplace.rs` ; `LINUX_NVIDIA_ZERO_COPY` dans `crates/anyxboxx/src/run/settings.rs` | tests unitaires (verdict, lignes de découpe) et tests WARP (écrits, pas encore compilés) ; pas mesuré dans le jeu |
 | Repris de [M1LK](https://github.com/3cvil/M1LK) : le retour de la mémoire write-combining sauté (`VICTORY_SKIP_WC_BACK=1`), le watchdog du titre désarmé (`VICTORY_NO_WATCHDOG=1`), les deux dans le seul profil `linux-nvidia` ; les rectangles d'effacement envoyés par lots de 16 (tout GPU, même résultat) | `third_party/victory/crates/victory-gpu/src/wc_back.rs`, `host.rs`, `list.rs` ; `victory-hle/src/modules/xmem.rs` ; `victory-loader/src/watchdog.rs` ; `apps/victory/src/run.rs` | tests unitaires (écrits, pas encore compilés) ; mesuré par M1LK sous Windows (plus bas), pas sous Linux |
+| Repris de [VIctory-Tux](https://github.com/itzwayago/VIctory-Tux) : les crochets de copie de Wine du portage 2 du rendu (`VICTORY_PORT_DESCRIPTORS=1`), le décalage d'emplacement (`VICTORY_SLOT_BIAS=1`), les tables aux seuls emplacements lus (`VICTORY_TABLE_NAMED_ONLY=1`), `VICTORY_HEAP_ROUND`, les relectures de textures asynchrones (`VICTORY_TEXBACK_ASYNC=1`), le retrait sélectif de niveaux (`VICTORY_TEXTURE_MIP_DROP=1`), `VICTORY_SKIP_WC_BACK=2`, les nombres mesh dynamiques aussi dans le repli mesh (`VICTORY_MESH_DYN_COUNTS=1`), `VICTORY_SKIP_RT=1` ; tous désactivés par défaut, les trois premiers avec `VICTORY_WAIT_RESIDENT=0` et les tampons sur la carte dès 256 Kio dans `linux-nvidia` | `third_party/victory/crates/victory-gpu/src/port_descriptors.rs`, `texback.rs`, `resource.rs`, `wc_back.rs`, `shadow.rs`, `pipeline/make.rs` ; `victory-hle/src/modules/kernel.rs` ; `victory-shader/src/emit/lower.rs`, `shader.rs`, `mod.rs` ; `victory-gpu/src/descriptor/host.rs`, `draw.rs`, `pipeline.rs` | tests unitaires et un test WARP/GPU (écrits, pas encore compilés) ; mesuré par VIctory-Tux sur une RTX 2060 SUPER sous Proton (plus bas), pas ici |
 
 ## Réglages à essayer le premier jour (Windows d'abord)
 
@@ -189,7 +190,7 @@ sont lus comme `VICTORY_*` en interne ; les nôtres gardent les noms `VICTORY_*`
 | `M1LK_COPY_PLAIN=1` | Les copies hôte lisent la mémoire du titre en place, un gestionnaire de fautes retombant sur la lecture par le noyau | essai 35 : copies 86 → 72 ms par image, mêmes i/s | pas repris : `VICTORY_SAFE_COPY` de notre base (par défaut, `safecopy.rs`) est la même idée |
 | `M1LK_RAM_SWEEP`, `M1LK_RAM_TRIM_MB` | Délais d'inactivité plus courts pour les copies hôte dans les bandes de RAM Watch/High ; réduction des pools de listes inactives | pas de mesure isolée | pas repris : notre budget de fenêtres (`VICTORY_WINDOW_BUDGET_MB`, dans le profil) et `residency::pressured` couvrent les bandes ; réduire l'ensemble de travail fait peu sous Wine |
 | `M1LK_SECTION_MB=2` | Mémoire physique en sections de 2 Mo | build fusionné (essai 4) | pas repris : M1LK lui-même le coupe sous Wine |
-| `M1LK_TEXTURE_MIP_DROP*`, `M1LK_TEXTURE_MIP_CAP` | Retire les plus grands niveaux des textures (surfaces plus floues, moins de mémoire) | essais 1 à 4 avec d'autres changements ; pas de mesure isolée | pas repris : il touche la création des textures, les copies et les vues dans quatre fichiers ; mérite une séance à lui avec une compilation |
+| `M1LK_TEXTURE_MIP_DROP*`, `M1LK_TEXTURE_MIP_CAP` | Retire les plus grands niveaux des textures (surfaces plus floues, moins de mémoire) | essais 1 à 4 avec d'autres changements ; pas de mesure isolée | pas repris tel quel : le `VICTORY_TEXTURE_MIP_DROP` sélectif de VIctory-Tux (plus bas) l'est, sur la mécanique des niveaux tenus de cet arbre |
 | `--sparse-textures` | Pose `VICTORY_LEVELS_ON_DEMAND=1` | pas mesuré seul | déjà chez nous (`victory-gpu/src/tiles.rs`), désactivé par défaut |
 
 Ce que M1LK a appris de la mémoire en place : son `M1LK_INPLACE=1` (essai 16) marchait à 2,6 i/s contre environ 4,
@@ -231,6 +232,88 @@ suréchantillonneur (un conteneur `ACCC`/`FSPX`) et pour des dessins écartés d
 un essai avec `--override VICTORY_UPSCALER=6` (le suréchantillonneur du titre à la place de FidelityFX) et un avec
 `VICTORY_UPSCALER=7`. Une image avec `6` et pas sans lui désigne les passes FidelityFX, comme chez M1LK. Pas encore
 essayé ici.
+
+## Repris de VIctory-Tux (mesuré là-bas sous Linux avec NVIDIA, pas ici)
+
+[itzwayago/VIctory-Tux](https://github.com/itzwayago/VIctory-Tux) (GPL-3.0-or-later, v0.2.0 à `c58a7e3`) fait
+tourner VIctory sous Wine/Proton-CachyOS (ntsync) et vkd3d-proton 3.2 sur une RTX 2060 SUPER 8 Go (PCIe 3.0 x16,
+BAR1 de 256 Mio, comme ici), un i5-11400F 6c/12t, 32 Go, NVIDIA 620.70. Ses mesures : `preparing` 76,7 → 20 à
+24 ms par image, `desc heap sync` 35,1 → 3,4 ms, `copying back` 26,4 → 6,1 à 12,3 ms, 6,5 → 14 à 16 i/s en
+moyenne. Sa base est un autre arbre de VIctory (avatarmanz/VIctory-7900XTX sur Marvisak), donc son code a été
+adapté, pas copié. Rien ici n'a encore été compilé ni lancé.
+
+| Réglage | Ce qu'il fait | Mesure de VIctory-Tux | Ici |
+| --- | --- | --- | --- |
+| `VICTORY_PORT_DESCRIPTORS=1` + crochets de copie de Wine | Le portage 2 du rendu enveloppe aussi `memcpy_s`, `memmove_s`, `RtlCopyMemory`, `RtlMoveMemory` et les copies que le titre demande par `GetProcAddress` ; une copie dans un enregistrement marque l'emplacement où elle commence ; un écrivain manqué hors du titre est nommé `module+décalage` | `desc heap sync` 15,1 → 3,4 ms, `desc asking` 9,5 → 0,1 ms, 0,00 enregistrement manqué par image (avec `EVERY=32 CHECK=2`) | repris (`victory-gpu/src/port_descriptors.rs`, `victory-hle/src/modules/kernel.rs`) ; actif dans `linux-nvidia` avec le budget de repli de cet arbre (16 pages toutes les 8 images) |
+| `VICTORY_TEXBACK_ASYNC=1` | Les relectures de textures (les cartes d'eau que lit le processeur du titre) sont sorties de leur tampon par le thread qui atterrit les soumissions et détuilées dans la mémoire du titre par un thread à elles ; de plusieurs en attente pour une même texture, seule la plus récente est écrite | partie de la baisse du retour ci-dessus ; l'attente du verrou des mappages montait à 100-400 ms certaines images sur le thread d'atterrissage | repris, désactivé sauf `1` (actif par défaut là-bas) ; actif dans `linux-nvidia`. Le pool de tampons de relecture (`VICTORY_READBACK_POOL`) n'est pas repris |
+| `VICTORY_TEXTURE_MIP_DROP=1`, `VICTORY_TEXTURE_MIP_DROP_MIN_SIZE=2048` | Les textures de 2048x2048 ou plus commencent un niveau plus bas sur la carte (jusqu'à 3 niveaux) ; visages, interface et cartes plus petites gardent tous leurs niveaux ; seulement avec les niveaux tenus actifs (par défaut) | son profil 8 Go : aucune texture refusée faute de place, mémoire de la carte stable ~7,8 → ~7,2 Go, images de jour et d'intérieur propres selon lui | repris (`victory-gpu/src/resource.rs`), désactivé sauf réglage ; actif dans `linux-nvidia` |
+| `VICTORY_WAIT_RESIDENT=0` | Pas d'attente que la nouvelle mémoire soit résidente (Vulkan n'a pas de résidence) | 52,2 s d'attentes → 0 | déjà chez nous ; actif dans `linux-nvidia` |
+| `VICTORY_CARD_BUFFERS_MIN_KB=256`, `VICTORY_CARD_BUFFERS_MB=1024` | Copies des tampons du titre sur la carte dès 256 Kio, jusqu'à 1 Gio | 0 refusé ; 64 Kio donnaient 6 fois plus de passes de hachage/comparaison et 128 refus | déjà chez nous ; dans `linux-nvidia` (au lieu de 1 Mio et 512 Mo) |
+| `VICTORY_SKIP_WC_BACK=2` (leur `VICTORY_WC_NO_BACK=1`) | Les copies d'au moins `VICTORY_SKIP_WC_BACK_MIN_KB` (1024 sauf réglage ; 64 là-bas) entièrement en mémoire write-combining gardent les écritures des shaders sur la carte sans rien différer : ni instantané, ni hachage/comparaison sur la carte, ni rapatriement. `1` reste le saut du seul rapatriement de M1LK | partie de la baisse du retour ci-dessus, aucune perte du périphérique dans ses essais | repris comme second mode du réglage de M1LK, pas un second réglage ; `linux-nvidia` garde `1` (une perte du périphérique a été signalée avec le saut de comparaison de M1LK) |
+| `VICTORY_MESH_DYN_COUNTS=1` | Les programmes mesh utilisent les nombres que demande leur `GS_ALLOC_REQ` (`m0 = sommets \| primitives << 12`) : comme le NGG de RDNA 2 jette les exports de primitive des lanes au-delà du nombre de primitives, et qu'un sommet au-delà du nombre de sommets ne contient rien, ces primitives sont éliminées. Dans la forme mesh, un `setMeshOutputCounts` dynamique ; **dans la forme compute du repli mesh (Pascal, à nous)** les nombres de la demande sont pris au même endroit et `emit_indices` écrit le 0 compacté pour une lane au-delà du nombre de primitives ou un coin au-delà du nombre de sommets (les emplacements partent éliminés par groupe comme avant) | mesuré là-bas avec de vrais mesh shaders seulement (ses « nombres dynamiques GS_ALLOC_REQ », avec `VICTORY_MESH_LAUNCH=0`) | repris, désactivé sauf `1` ; la partie repli est à nous, avec un test WARP/GPU (`emit/mesh_fallback_tests.rs`) ; **pas** dans `linux-nvidia` : personne n'a encore mesuré la forme de repli. À essayer en premier sur la GTX 1070 : les lanes au-delà du nombre peuvent exporter des indices résiduels, dessinés aujourd'hui en triangles parasites |
+| `VICTORY_SLOT_BIAS=1` | Une vue de tampon brute ou structurée en dwords qui commence sur un dword mais hors des 16 octets est faite à son plancher de 16 octets sur la copie de son tampon, les octets au-delà (0/4/8/12) dans les bits 24..27 de son mot de la table des pas (bits de pas 30 → 24) ; les shaders traduits les ajoutent à leurs décalages (chargements bruts, structurés et formatés, la requête du nombre d'éléments). Sans lui une telle vue reçoit une copie de ses propres octets (`shadow::exact` : un tampon créé sous un verrou et rafraîchi à chaque image), faite depuis la passe du tas et les tables | vues hors des éléments de leur copie 1 984 → 1,3 par image (-99,94 %), passes de hachage/comparaison de la carte 187/363 → 12/56, plus de NaN HDR après sa correction v3 | repris (`victory-shader/src/emit/shader.rs`, `lower.rs` ; `victory-gpu/src/descriptor/host.rs`, `draw.rs`), désactivé sauf `1`, pris dans la clé du cache de shaders ; **pas** dans `linux-nvidia` (il change la traduction de tous les chargements de tampons et la fabrication des vues ; pas mesuré ici). Premier essai contre la passe du tas |
+| `VICTORY_TABLE_NAMED_ONLY=1` | Une table de descripteurs faite à neuf ne contient que les emplacements que son programme peut lire (`victory_shader::emit::table_reads_of` : ses chargements scalaires de la table et les entrées que sa liste nomme ; tous là où l'un est lu à un décalage calculé ou choisi par des constantes racine), pas tous jusqu'à la dernière entrée. La nôtre met l'ensemble des emplacements dans la clé de la table (un autre programme qui lit d'autres emplacements a sa table à lui) au lieu du champ de bits par table rempli à la demande de VIctory-Tux | ~82 000 emplacements de tables non faits par image | repris sous cette forme plus simple (`victory-gpu/src/draw.rs`, `pipeline.rs`), désactivé sauf `1` ; **pas** dans `linux-nvidia`. Coûte plus d'emplacements dynamiques quand beaucoup de programmes partagent une table, et une seconde analyse de chaque programme à la création de son pipeline |
+| `VICTORY_HEAP_ROUND=64` | La passe du tas revoit à chaque passe un 64e des emplacements de tampons non écrits au lieu d'un 16e | sa valeur par défaut dans le code ; mesuré pire (-17 %) seulement avec `VICTORY_LATE_WAIT=3` | repris comme réglage (16 par défaut, inchangé) ; une expérience |
+| `VICTORY_SKIP_RT=1` | Les passes de lancer de rayons matériel (liste nommée, resserrée dans son `2936f3c`) laissées de côté sans le constructeur de structure ; pas les passes de sondes et de réflexions en espace écran ni celle des voxels | utilisé avec `nodxr` de vkd3d-proton sur NVIDIA | repris (`victory-gpu/src/pipeline/make.rs`), désactivé sauf `1` ; pas dans `linux-nvidia` (cet arbre laisse déjà de côté la résolution et l'activation des rayons sans constructeur) |
+
+Pas repris, et pourquoi :
+
+- La passe du tas elle-même (`heap_buffer_pass`, 123 à 130 ms des 165 à 178 ms de `preparing` dans notre essai
+  sur i3-8100) : VIctory-Tux n'y a changé que son tour (plus haut), l'ordre de sa liste d'emplacements (triée, sans
+  doublons) et tient les étendues par copie à jour emplacement par emplacement au lieu de les reconstruire à partir
+  de ~80 000 plages à chaque passe ; son `mirror` est le nôtre. Son gain là vient de `VICTORY_SLOT_BIAS` (plus de
+  copies `shadow::exact` sous un verrou) et du portage 2. Les étendues incrémentales ne sont pas reprises (quelques
+  ms sur un thread au plus ; à faire une fois le reste mesuré).
+- Le regroupement sans verrou `CopyBatch`, la `TextureQueue` à 3 niveaux, `mimalloc`, la recherche de morceaux en
+  AVX2, les passes DXIL LICM et de repliement (`VICTORY_SHADER_OPT=447` : ici le masque est `& 127`, donc 447 vaut
+  63, la valeur par défaut ; sans effet), `VICTORY_SPLIT_LDS_OPT` : d'autres bases de code, pas demandés ici.
+- `VICTORY_ASYNC_SUBMIT=1` : le nôtre existe mais demande l'attente tardive du relais (`VICTORY_LATE_WAIT` étape 3
+  ou le relais actif) ; `linux-nvidia` pose `VICTORY_LATE_WAIT=0` (la valeur mesurée de linux-amd, et la mémoire
+  sans copie en a besoin), donc le réglage dirait seulement qu'il ne peut pas démarrer. VIctory-Tux le fait
+  tourner avec `VICTORY_RELAY=2` et 3 threads d'atterrissage / 2 workers de pipelines sur 6 cœurs.
+- `VICTORY_PORT_CONSTANTS=1` (portage 1 du rendu) : laissé coupé. VIctory-Tux a dû ajouter une sonde sous Wine
+  (un tas sur une vue de section lisait des zéros sous RADV, le monde noir), et une mémoire du titre en pages
+  privées que rien ne surveille a fait disparaître l'eau dans un autre fork. Le nôtre l'ouvre par une vue à nous
+  (`inplace/wine.rs`), pas mesuré.
+- `VICTORY_PORT_GUARD=1`, `VICTORY_PORT_JOURNAL=1` (portages 6 et 7) : actifs dans VIctory-Tux, mais son
+  `watch.rs` diffère (registre des placeholders de Wine) ; pas mesurés chez nous, donc laissés en expérience
+  (plus bas).
+
+### Réglages NVIDIA et vkd3d-proton de VIctory-Tux
+
+Pour NVIDIA il pose `DXVK_CONFIG="dxgi.hideNvidiaGpu = False"` (comme `linux-nvidia`),
+`VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains,VK_EXT_descriptor_heap` (blocages et mauvaise indexation des
+descripteurs avec le pilote 620), `VKD3D_CONFIG=no_staggered_submit,force_static_cbv,memory_allocator_skip_clear,nodxr`,
+`VKD3D_SWAPCHAIN_PRESENT_MODE=IMMEDIATE`, `PROTON_USE_NTSYNC=1`, `WINEFSYNC=1`, un `WINE_CPU_TOPOLOGY` tiré des
+paires de cœurs jumeaux et un cache disque de shaders NVIDIA de 4 Gio. Rejetés là-bas : `single_queue` (-9 %),
+`VKD3D_SWAPCHAIN_LATENCY_FRAMES=1`, `VICTORY_TABLE_CONSTANTS=1` (Xid 109), les listes Wave64 forcées (Xid 109).
+Ses blocages Xid 109 venaient des listes Wave64 forcées et de passes expérimentales, pas des extensions.
+
+Pour la GTX 1070 (pilote 580, Pascal) : `linux-nvidia` demande à vkd3d-proton `VKD3D_CONFIG=descriptor_heap`
+(les 1 245 184 vues du titre). On ne sait pas ici si le pilote 580 expose `VK_EXT_descriptor_heap` ou
+`VK_NV_raw_access_chains` : vérifier avec `vulkaninfo | grep -E "descriptor_heap|raw_access_chains"` avant de
+recopier le `VKD3D_DISABLE_EXTENSIONS` de VIctory-Tux (si aucune n'apparaît, il ne change rien). `nodxr` vaut la
+peine sur Pascal (DXR y est trop lent et le profil garde le constructeur coupé). Sur 4 threads sans SMT la
+topologie des jumeaux est l'identité : `WINE_CPU_TOPOLOGY` n'apporte rien.
+
+### Peu coûteux à essayer avec le build actuel (variables seules)
+
+Ces réglages existent déjà dans l'arbre tel qu'il est compilé aujourd'hui (avant ce portage) :
+
+- `--override VICTORY_WAIT_RESIDENT=0`, `--override VICTORY_CARD_BUFFERS_MIN_KB=256 --override
+  VICTORY_CARD_BUFFERS_MB=1024` (les valeurs mémoire mesurées ci-dessus).
+- `--override VICTORY_PORT_DESCRIPTORS=1` (sans les nouveaux crochets de copie : moins d'enregistrements
+  signalés, plus de travail pour le repli).
+
+Avec ce portage compilé, contre la passe du tas d'abord : `--override VICTORY_SLOT_BIAS=1`, puis
+`--override VICTORY_TABLE_NAMED_ONLY=1`, puis `--override VICTORY_HEAP_ROUND=64`, un à la fois (les lignes
+`heap buffers` et `preparing` du journal, et l'image).
+- `--override VICTORY_PORT_GUARD=1 --override VICTORY_PORT_JOURNAL=1` (portages 6 et 7, côté processeur de la
+  surveillance des écritures).
+- `VKD3D_CONFIG=descriptor_heap,nodxr,no_staggered_submit,memory_allocator_skip_clear` et
+  `VKD3D_SWAPCHAIN_PRESENT_MODE=IMMEDIATE` dans l'environnement.
+- Pas `VICTORY_SHADER_OPT=447` (sans effet ici), ni `VICTORY_ASYNC_SUBMIT=1` avec le `VICTORY_LATE_WAIT=0` du
+  profil.
 
 ## À mesurer d'abord (build diagnostics)
 

@@ -151,6 +151,16 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Mesh programs culled by their requested counts (the mesh form and
+        // the fallback's compute form): only when on, as above.
+        if victory_shader::emit::mesh_dyn_counts() {
+            bytes.extend_from_slice(b"VICTORY_MESH_DYN_COUNTS=1");
+        }
+        // Raw views at their 16-byte floor, the bias added by the shaders
+        // (with the format loads' fix of itzwayago/VIctory-Tux 2936f3c).
+        if victory_shader::emit::slot_bias_on() {
+            bytes.extend_from_slice(b"VICTORY_SLOT_BIAS=3");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

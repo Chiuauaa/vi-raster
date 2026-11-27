@@ -81,7 +81,49 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
+    if skip_rt_enabled() && shaders.iter().any(|s| matches_rt_skip(&s.container)) {
+        return Some("hardware ray-tracing pass, skipped by VICTORY_SKIP_RT=1");
+    }
     None
+}
+
+/// Pass names (in the shader containers) of the hardware ray-tracing passes
+/// `VICTORY_SKIP_RT=1` leaves out. Not the screen-space probe and reflection
+/// passes, nor the voxel one (`RaytraceVBuffer` with `Voxels`): what they
+/// write other passes read, and left out they leave it unwritten (NaNs).
+/// The list narrowed by itzwayago/VIctory-Tux (2936f3c), measured there on
+/// NVIDIA (RTX 2060 SUPER, Proton, with vkd3d-proton's `nodxr`).
+const RT_SKIP_PATTERNS: &[&[u8]] = &[
+    b"CS_GatherRaymarchedLocalLightsClassified",
+    b"TraceRays_BVH",
+    b"RTShadowTrace",
+    b"RTDistantShadowTrace",
+    b"RTDistantLODLightShadow",
+    b"TraceShadowRays",
+    b"RaytraceShadows",
+    b"IrradianceCache_ShadowTrace",
+    b"ShadowRaytracing",
+    b"CollisionRaytraced",
+];
+
+/// Whether a shader container is one of [`RT_SKIP_PATTERNS`]' passes.
+fn matches_rt_skip(bytes: &[u8]) -> bool {
+    let has = |pat: &[u8]| bytes.windows(pat.len()).any(|w| w == pat);
+    RT_SKIP_PATTERNS.iter().any(|pat| has(pat)) || (has(b"RaytraceVBuffer") && !has(b"Voxels"))
+}
+
+/// `VICTORY_SKIP_RT=1` (off unless set), and only without the structure
+/// builder (`VICTORY_BVH_BUILDER=1` turns it off).
+fn skip_rt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SKIP_RT").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1");
+        if on {
+            tracing::info!("VICTORY_SKIP_RT=1: hardware ray-tracing passes are left out");
+        }
+        on
+    })
 }
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
@@ -610,6 +652,16 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hardware ray-tracing passes are matched; the voxel one and the
+    /// screen-space ones are not.
+    #[test]
+    fn skip_rt_matches_hardware_passes_only() {
+        assert!(matches_rt_skip(b"..RTShadowTrace_Main.."));
+        assert!(matches_rt_skip(b"..RaytraceVBuffer.."));
+        assert!(!matches_rt_skip(b"..RaytraceVBuffer_Voxels.."));
+        assert!(!matches_rt_skip(b"..CS_ScreenProbes_Trace.."));
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {

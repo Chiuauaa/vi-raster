@@ -102,6 +102,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// `VICTORY_SKIP_WC_BACK=2` ([`crate::wc_back::skip_whole`]) for this
+    /// copy: 0 not asked yet, 1 no, 2 yes.
+    wc_whole: AtomicU8,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3600,6 +3603,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            wc_whole: AtomicU8::new(0),
         }
     }
 
@@ -3629,8 +3633,27 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
+        // A large card copy of write-combining memory with
+        // `VICTORY_SKIP_WC_BACK=2`: what shaders write stays on the card,
+        // nothing deferred (`crate::wc_back`).
+        if self.card.is_some() && self.wc_whole() {
+            return;
+        }
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// [`crate::wc_back::skip_whole`] for this copy, asked once.
+    fn wc_whole(&self) -> bool {
+        match self.wc_whole.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let whole = crate::wc_back::skip_whole(self.start as usize, self.len as usize);
+                self.wc_whole.store(if whole { 2 } else { 1 }, Ordering::Relaxed);
+                whole
+            }
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders

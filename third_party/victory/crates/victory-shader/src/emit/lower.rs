@@ -259,6 +259,167 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+
+/// Plan for dynamic `dx.op.setMeshOutputCounts(verts, prims)` lowered from
+/// RDNA2 `s_sendmsg(GS_ALLOC_REQ)` (`m0 = verts | (prims << 12)`), opt-in via
+/// `VICTORY_MESH_DYN_COUNTS=1` (from itzwayago/VIctory-Tux). In the mesh
+/// fallback's compute form the same counts only cull: no output counts are
+/// declared there.
+#[derive(Clone, Copy)]
+struct MeshDynPlan {
+    emit_block: usize,
+    after_inst: Option<usize>,
+    lds_slot: Option<u32>,
+}
+
+/// Computes a safe dynamic `setMeshOutputCounts` plan for a mesh program when
+/// `VICTORY_MESH_DYN_COUNTS=1`: requires an acyclic, all-lane block dominating
+/// every `Fields::Exp` with all `s_sendmsg(GS_ALLOC_REQ)` sites strictly before
+/// (or one site before the first export inside that block) and room for 1 LDS
+/// dword when broadcast is needed.
+fn plan_mesh_dyn_counts(
+    p: &Program,
+    st: &Structured,
+    bad: &HashMap<Value, Why>,
+    order: &[usize],
+    index: &[usize],
+    idom: &[usize],
+    lds_dwords: &mut u32,
+) -> Option<MeshDynPlan> {
+    if !super::mesh_dyn_counts() {
+        return None;
+    }
+    let mut alloc_sites: Vec<(usize, usize)> = Vec::new();
+    let mut exp_blocks: Vec<usize> = Vec::new();
+    for &b in order {
+        let mut saw_exp = false;
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if inst.name() == "s_sendmsg"
+                && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+            {
+                let m0 = inst.read(Reg::S(crate::ir::M0))?;
+                if bad.contains_key(&m0) {
+                    return None;
+                }
+                alloc_sites.push((b, i));
+            }
+            if matches!(inst.fields, Fields::Exp { .. }) {
+                saw_exp = true;
+            }
+        }
+        if saw_exp {
+            exp_blocks.push(b);
+        }
+    }
+    if alloc_sites.is_empty() || exp_blocks.is_empty() {
+        return None;
+    }
+    // LCA of all export blocks in the dominator tree.
+    let mut exp_dom = exp_blocks[0];
+    for &eb in &exp_blocks[1..] {
+        let (mut a, mut b) = (exp_dom, eb);
+        while a != b {
+            while index[a] > index[b] {
+                let next = idom[a];
+                if next == a || next == usize::MAX {
+                    return None;
+                }
+                a = next;
+            }
+            while index[b] > index[a] {
+                let next = idom[b];
+                if next == b || next == usize::MAX {
+                    return None;
+                }
+                b = next;
+            }
+        }
+        exp_dom = a;
+    }
+    // `exp_dom` must be reached uniformly by all lanes.
+    let all_lanes = all_lane_blocks(st)?;
+    if !all_lanes.get(exp_dom).copied().unwrap_or(false) {
+        return None;
+    }
+    // Collect blocks reachable strictly after `exp_dom` in CFG; `exp_dom` must
+    // not be in a cycle (cannot reach itself).
+    let mut after_dom = vec![false; p.blocks.len()];
+    let mut work: Vec<usize> = Vec::new();
+    let push_succs = |b: usize, seen: &mut [bool], work: &mut Vec<usize>| {
+        let mut push = |t: usize| {
+            if index.get(t).copied().unwrap_or(usize::MAX) != usize::MAX && !seen[t] {
+                seen[t] = true;
+                work.push(t);
+            }
+        };
+        match p.blocks[b].exit {
+            Exit::Jump(t) => push(t),
+            Exit::Branch { taken, not_taken } => {
+                push(taken);
+                push(not_taken);
+            }
+            Exit::End | Exit::Indirect => {}
+        }
+    };
+    push_succs(exp_dom, &mut after_dom, &mut work);
+    while let Some(cur) = work.pop() {
+        push_succs(cur, &mut after_dom, &mut work);
+    }
+    if after_dom[exp_dom] {
+        return None;
+    }
+    // No `GS_ALLOC_REQ` may occur strictly after `exp_dom`.
+    if alloc_sites.iter().any(|&(ab, _)| after_dom[ab]) {
+        return None;
+    }
+    let in_dom: Vec<usize> = alloc_sites
+        .iter()
+        .filter(|&&(ab, _)| ab == exp_dom)
+        .map(|&(_, ai)| ai)
+        .collect();
+    if !in_dom.is_empty() {
+        if alloc_sites.len() != 1 {
+            return None;
+        }
+        let ai = in_dom[0];
+        let first_exp = p.blocks[exp_dom]
+            .insts
+            .iter()
+            .position(|inst| matches!(inst.fields, Fields::Exp { .. }));
+        if first_exp.is_some_and(|ei| ai >= ei) {
+            return None;
+        }
+        if st.guards[exp_dom][ai].is_none() {
+            return Some(MeshDynPlan {
+                emit_block: exp_dom,
+                after_inst: Some(ai),
+                lds_slot: None,
+            });
+        }
+        if *lds_dwords >= 8192 {
+            return None;
+        }
+        let slot = *lds_dwords;
+        *lds_dwords += 1;
+        return Some(MeshDynPlan {
+            emit_block: exp_dom,
+            after_inst: Some(ai),
+            lds_slot: Some(slot),
+        });
+    }
+    // All `GS_ALLOC_REQ` sites strictly precede `exp_dom`: broadcast through 1 LDS dword.
+    if *lds_dwords >= 8192 {
+        return None;
+    }
+    let slot = *lds_dwords;
+    *lds_dwords += 1;
+    Some(MeshDynPlan {
+        emit_block: exp_dom,
+        after_inst: None,
+        lds_slot: Some(slot),
+    })
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -326,6 +487,12 @@ struct Lower<'a> {
     mesh_out: Option<(V, V, super::mesh_fallback::MeshLayout)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh with `VICTORY_MESH_DYN_COUNTS=1`: where the counts of the
+    /// program's `GS_ALLOC_REQ` are taken ([`plan_mesh_dyn_counts`]).
+    mesh_dyn: Option<MeshDynPlan>,
+    /// Mesh: the vertex and primitive counts taken there (clamped to the
+    /// maxima), once [`Lower::emit_mesh_dyn_counts`] has run.
+    mesh_dyn_counts_v: Option<(V, V)>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -2070,6 +2237,7 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let mut mesh_dyn = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -2090,6 +2258,7 @@ impl<'a> Lower<'a> {
                 index[b] = n;
             }
             let idom = crate::ir::idoms(&p.blocks, &order, &index);
+            mesh_dyn = plan_mesh_dyn_counts(p, x.st, bad, &order, &index, &idom, &mut s.lds_dwords);
             let alloc: Vec<usize> = (0..p.blocks.len())
                 .filter(|&b| {
                     p.blocks[b].insts.iter().any(|i| {
@@ -2207,6 +2376,8 @@ impl<'a> Lower<'a> {
             flat: None,
             mesh_out: None,
             no_barrier,
+            mesh_dyn,
+            mesh_dyn_counts_v: None,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -2920,6 +3091,14 @@ impl<'a> Lower<'a> {
                 self.lds_meeting();
             }
             let mut i = 0;
+            // Dynamic mesh counts broadcast before this block: read here.
+            if let Some(plan) = self.mesh_dyn
+                && plan.emit_block == b
+                && plan.after_inst.is_none()
+            {
+                let slot = plan.lds_slot.expect("mesh_dyn LDS slot");
+                self.emit_mesh_dyn_from_lds(slot);
+            }
             while i < p.blocks[b].insts.len() {
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -5435,6 +5614,12 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        if self.mesh_dyn.is_some() {
+            // The counts are declared where the program's request gives them
+            // (`emit_mesh_dyn_counts`), with the primitives' first culling.
+            self.mesh_dyn_prologue();
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -5509,7 +5694,123 @@ impl<'a> Lower<'a> {
             self.mesh_store(offset, &[z]);
             self.end_guarded(at, &[]);
         }
+        // Dynamic counts (`VICTORY_MESH_DYN_COUNTS=1`): the slots above stay
+        // culled where no lane exports, and `emit_indices` culls the
+        // primitives past the request's counts.
+        if self.mesh_dyn.is_some() {
+            self.mesh_dyn_prologue();
+        }
         Ok(())
+    }
+
+    /// Dynamic mesh counts: the LDS dword they are broadcast through is
+    /// cleared in the entry by the first lane, so a path without a
+    /// `GS_ALLOC_REQ` reads counts of (0, 0). Nothing without that dword.
+    fn mesh_dyn_prologue(&mut self) {
+        let Some(slot) = self.mesh_dyn.and_then(|plan| plan.lds_slot) else {
+            return;
+        };
+        let flat = self.mesh_thread();
+        let z = self.s.m.i32(0);
+        let first = self.s.m.cmp(self.cur, pred::EQ, flat, z);
+        let at = self.begin_guarded(Some(first));
+        let lds = self.s.lds();
+        let idx = self.s.m.i32(slot);
+        let ptr = self.s.m.element(self.cur, lds, idx);
+        self.s.m.store(self.cur, ptr, z);
+        self.end_guarded(at, &[]);
+        self.group_sync(self.cur);
+    }
+
+    /// `s_sendmsg(GS_ALLOC_REQ)` with dynamic mesh counts: its `m0` (the
+    /// declared maxima where it cannot be read) is taken as the counts at
+    /// once, or written to the plan's LDS dword by the lanes that send it
+    /// and read back after a group barrier in the block every export
+    /// follows.
+    fn gs_alloc_req(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let plan = self.mesh_dyn.expect("mesh_dyn");
+        let maxima = self.s.mesh.map_or(0, |m| (m.max_vertices & 0xFFF) | ((m.max_primitives & 0xFFF) << 12));
+        let m0 = inst
+            .read(Reg::S(crate::ir::M0))
+            .and_then(|v| self.i32_of(v).ok())
+            .unwrap_or_else(|| self.s.m.i32(maxima));
+        let Some(slot) = plan.lds_slot else {
+            self.emit_mesh_dyn_counts(m0);
+            return Ok(());
+        };
+        let guard = self.guard(b, i)?;
+        let at = self.begin_guarded(guard);
+        let lds = self.s.lds();
+        let idx = self.s.m.i32(slot);
+        let ptr = self.s.m.element(self.cur, lds, idx);
+        self.s.m.store(self.cur, ptr, m0);
+        self.end_guarded(at, &[]);
+        if plan.emit_block == b && plan.after_inst == Some(i) {
+            self.emit_mesh_dyn_from_lds(slot);
+        }
+        Ok(())
+    }
+
+    /// Reads the packed `GS_ALLOC_REQ` word broadcast through LDS `slot`
+    /// (after a group barrier) and takes it as the counts.
+    fn emit_mesh_dyn_from_lds(&mut self, slot: u32) {
+        self.group_sync(self.cur);
+        let lds = self.s.lds();
+        let idx = self.s.m.i32(slot);
+        let ptr = self.s.m.element(self.cur, lds, idx);
+        let raw = self.s.m.load(self.cur, ptr);
+        self.emit_mesh_dyn_counts(raw);
+    }
+
+    /// The counts of packed `raw = vertices | primitives << 12`, each
+    /// clamped to its declared maximum, kept for the exports. The mesh form
+    /// declares them (`setMeshOutputCounts`) and culls primitives `0..prims`
+    /// first, as the plain prologue does for all of them; the fallback's
+    /// compute form only keeps them (its slots were culled in the entry).
+    fn emit_mesh_dyn_counts(&mut self, raw: V) {
+        let mesh = self.s.mesh.expect("mesh");
+        let threads = self.s.threads.expect("mesh")[0];
+        let c = self.cur;
+        let void = self.s.t.void;
+        let mask12 = self.s.m.i32(0xFFF);
+        let k12 = self.s.m.i32(12);
+        let raw_v = self.s.m.bin(c, Bin::And, raw, mask12);
+        let shifted = self.s.m.bin(c, Bin::LShr, raw, k12);
+        let raw_p = self.s.m.bin(c, Bin::And, shifted, mask12);
+        let max_v = self.s.m.i32(mesh.max_vertices);
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let v_ok = self.s.m.cmp(c, pred::IULE, raw_v, max_v);
+        let verts = self.s.m.select(c, v_ok, raw_v, max_v);
+        let p_ok = self.s.m.cmp(c, pred::IULE, raw_p, max_p);
+        let prims = self.s.m.select(c, p_ok, raw_p, max_p);
+        self.mesh_dyn_counts_v = Some((verts, prims));
+        if self.mesh_out.is_some() {
+            return;
+        }
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[verts, prims]);
+        let flat = self.mesh_thread();
+        let z = self.s.m.i32(0);
+        let passes = mesh.max_primitives.div_ceil(threads.max(1));
+        for pass in 0..passes {
+            let index = if pass == 0 {
+                flat
+            } else {
+                let past = self.s.m.i32(pass * threads);
+                self.s.m.bin(self.cur, Bin::Add, flat, past)
+            };
+            let guard = Some(self.s.m.cmp(self.cur, pred::IULT, index, prims));
+            let at = self.begin_guarded(guard);
+            self.s.op(
+                self.cur,
+                "emitIndices",
+                Attr::NoUnwind,
+                void,
+                169,
+                &[index, z, z, z],
+            );
+            self.end_guarded(at, &[]);
+        }
     }
 
     /// Mesh fallback: stores `values` (one to four dwords) at byte `offset`
@@ -6239,6 +6540,11 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
+            }
+            Fields::Sopp { imm }
+                if name == "s_sendmsg" && (imm & 0xF) == GS_ALLOC_REQ && self.mesh_dyn.is_some() =>
+            {
+                self.gs_alloc_req(inst, b, i)
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
@@ -7084,17 +7390,23 @@ impl<'a> Lower<'a> {
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
+            // `VICTORY_SLOT_BIAS=1`: the view begins at its 16-byte floor.
+            let addr_raw = if let Some(bias) = self.slot_bias(src, false)? {
+                self.s.m.bin(self.cur, Bin::Add, addr, bias)
+            } else {
+                addr
+            };
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
             let wide = Self::wide_loads();
             if wide {
-                let dwords = self.raw_dwords(h, addr, count);
+                let dwords = self.raw_dwords(h, addr_raw, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
             }
             for k in 0..if wide { 0 } else { count } {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = self.s.m.bin(b, Bin::Add, addr_raw, off);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
@@ -7155,7 +7467,13 @@ impl<'a> Lower<'a> {
                     root = true;
                     h
                 }
-                None => self.handle(site, src, false, (11, 0))?,
+                None => {
+                    // `VICTORY_SLOT_BIAS=1`: the view begins at its 16-byte floor.
+                    if let Some(bias) = self.slot_bias(src, true)? {
+                        addr = self.s.m.bin(self.cur, Bin::Add, addr, bias);
+                    }
+                    self.handle(site, src, false, (11, 0))?
+                }
             };
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
@@ -7523,7 +7841,17 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
+                // (`VICTORY_SLOT_BIAS=1`: less the bytes the host view begins
+                // before the title's, at its 16-byte floor.)
+                let mut n = field(self, 0);
+                if props.0 & 0xFF == 11
+                    && let Some(bias) = self.slot_bias(&src, true)?
+                {
+                    let ge = self.s.m.cmp(c, pred::IUGE, n, bias);
+                    let sub = self.s.m.bin(c, Bin::Sub, n, bias);
+                    let zero = self.s.m.i32(0);
+                    n = self.s.m.select(c, ge, sub, zero);
+                }
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -8477,6 +8805,90 @@ impl<'a> Lower<'a> {
         let phi = self.s.m.phi(join, self.s.t.i32);
         self.s.m.set_phi(phi, incoming);
         Ok(phi)
+    }
+
+    /// The 0..15 byte start bias packed into the host's [`SLOT_STRIDES`] /
+    /// [`SLOT_TABLE_STRIDES`] word of a raw view the host made at its 16-byte
+    /// floor (`VICTORY_SLOT_BIAS=1`; none without it). From
+    /// itzwayago/VIctory-Tux.
+    ///
+    /// [`SLOT_STRIDES`]: super::shader::SLOT_STRIDES
+    /// [`SLOT_TABLE_STRIDES`]: super::shader::SLOT_TABLE_STRIDES
+    fn slot_bias(&mut self, src: &Source, allow_table: bool) -> Result<Option<V>, Why> {
+        if !super::shader::slot_bias_on() {
+            return Ok(None);
+        }
+        let word = if matches!(src, Source::Loaded { .. }) {
+            self.slot_word(src, allow_table)?
+        } else {
+            self.slot_word_any(src, allow_table)?
+        };
+        Ok(word.map(|word| {
+            let c = self.cur;
+            let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
+            let shifted = self.s.m.bin(c, Bin::LShr, word, shift);
+            let mask = self.s.m.i32(0xF);
+            self.s.m.bin(c, Bin::And, shifted, mask)
+        }))
+    }
+
+    /// As [`Self::slot_word`], for a descriptor chosen among heap or table
+    /// slots (`Fetched`, `Phi`, `Select`, `Lanes`, `LanePhi`), so that the
+    /// bias applies to every view the host made at its 16-byte floor.
+    fn slot_word_any(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
+        let leaves = src.leaves();
+        if leaves.is_empty() {
+            return Ok(None);
+        }
+        let (mut has_heap, mut has_table) = (false, false);
+        for leaf in leaves {
+            let load = match leaf {
+                Source::Loaded { load, .. } | Source::Fetched { load, .. } => load,
+                _ => return Ok(None),
+            };
+            let root = self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .map(|p| p.root);
+            match root {
+                Some(RootType::ResourceHeap) => has_heap = true,
+                Some(RootType::Table) if tables => has_table = true,
+                _ => return Ok(None),
+            }
+        }
+        let srv_slot = if has_heap {
+            super::shader::SLOT_STRIDES
+        } else if has_table {
+            super::shader::SLOT_TABLE_STRIDES
+        } else {
+            return Ok(None);
+        };
+        let slot = match src {
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            _ => self.lane_heap_index(src, false)?,
+        };
+        let c = self.cur;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let h = self.s.root_srv_handle(srv_slot);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        Ok(Some(self.as_int(f)))
     }
 
     /// The bytes per element of the buffer view `src` names, if the program
@@ -12776,6 +13188,14 @@ impl<'a> Lower<'a> {
                 off = byte;
             }
         }
+        // `VICTORY_SLOT_BIAS=1`: a raw view (and a format load's, read raw)
+        // begins at its 16-byte floor; the bytes past it are the slot's bias.
+        if (!typed || format.is_some())
+            && (index.is_none() || used.is_some_and(|u| u.stride == 1))
+            && let Some(bias) = self.slot_bias(src, true)?
+        {
+            off = self.s.m.bin(self.cur, Bin::Add, off, bias);
+        }
         let c = self.cur;
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let mut u = if uav { 0x1000 } else { 0 };
@@ -13302,7 +13722,15 @@ impl<'a> Lower<'a> {
                 0
             };
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
+            let mesh_guard = if let Some((dyn_v, dyn_p)) = self.mesh_dyn_counts_v {
+                // Dynamic counts: a lane past them writes nothing.
+                let lim = if primitive { dyn_p } else { dyn_v };
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                match guard {
+                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                    None => Some(in_bounds),
+                }
+            } else if limit > 0 && threads > limit {
                 let lim = self.s.m.i32(limit);
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
@@ -13404,7 +13832,16 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let guard = if let Some((_, dyn_p)) = self.mesh_dyn_counts_v {
+            // Dynamic counts: a lane at or past the requested primitive count
+            // exports nothing, as on the console (its slot stays culled: the
+            // mesh form's first `emitIndices`, the fallback's packed 0).
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, dyn_p);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -13430,12 +13867,25 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
+        // Dynamic counts: a corner at or past the requested vertex count
+        // names a vertex nothing wrote (also no more than the lanes).
+        let dyn_v_limit = self.mesh_dyn_counts_v.map(|(dv, _)| match written {
+            Some(n) if self.s.mesh.is_some_and(|m| m.max_vertices > n) => {
+                let n = self.s.m.i32(n);
+                let le = self.s.m.cmp(c, pred::IULE, dv, n);
+                self.s.m.select(c, le, dv, n)
+            }
+            _ => dv,
+        });
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
+            if let Some(lim) = dyn_v_limit {
+                let past = self.s.m.cmp(c, pred::IUGE, i, lim);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            } else if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);

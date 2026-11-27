@@ -127,8 +127,8 @@ pub use mesh_fallback::{MeshFallback, MeshLayout, SLOT_MESH_OUT, emit_mesh_compu
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constants_raw, raw_views, set_raw_views, set_view_heap_limit, slot_bias_on, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -204,6 +204,49 @@ pub fn builder_fences() -> bool {
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// Whether mesh programs use the counts their `s_sendmsg(GS_ALLOC_REQ)` asks
+/// for (`m0 = vertices | primitives << 12`) instead of the declared maxima
+/// (`VICTORY_MESH_DYN_COUNTS=1`, opt-in; off by default). As the console's
+/// hardware does (RDNA 2 NGG: a primitive export from a lane at or past the
+/// primitive count is dropped, a vertex past the vertex count holds nothing),
+/// primitives past the counts, and those naming a vertex past them, are
+/// culled: in the mesh form through a dynamic `setMeshOutputCounts`, in the
+/// mesh fallback's compute form (hosts without mesh shaders) by the packed 0
+/// its primitive slots start with. Ported from itzwayago/VIctory-Tux
+/// (`plan_mesh_dyn_counts`), the fallback's part ours.
+///
+/// Part of the translation: the shader cache keys on it (the switch's value
+/// joins [`translation_fingerprint`]).
+pub fn mesh_dyn_counts() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_DYN_COUNTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_DYN_COUNTS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MESH_DYN_COUNTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`mesh_dyn_counts`] overridden to `on` on this thread
+/// (tests only; the previous override comes back after, also on unwind).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_mesh_dyn_counts<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_MESH_DYN_COUNTS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_MESH_DYN_COUNTS.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -359,6 +402,62 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+}
+
+/// Every descriptor of a root table the native program can read, as
+/// `(root slot, descriptor index)` (`u32::MAX`: any of that table's, where it
+/// is read at a computed offset or a descriptor is built from its words);
+/// `None` when the program has a spilled user-data table or cannot be
+/// tracked. Computed on demand from the program, so the translation and the
+/// shader cache are unchanged (`VICTORY_TABLE_NAMED_ONLY`, victory-gpu
+/// `draw.rs`). From itzwayago/VIctory-Tux (94656e7).
+pub fn table_reads_of(native: &NativeProgram) -> Option<Vec<(u8, u32)>> {
+    if crate::spill::is_spilled(native) {
+        return None;
+    }
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).ok()?;
+    let res = resource::track(&p, &native.layout, native.stage, None).ok()?;
+    table_reads(native, &p, &res)
+}
+
+fn table_reads(native: &NativeProgram, p: &ir::Program, res: &resource::Resources) -> Option<Vec<(u8, u32)>> {
+    let mut out = std::collections::BTreeSet::new();
+    for &(site, a) in &res.scalar {
+        let Some(rp) = native.layout.get(a.param) else { continue };
+        if rp.root != RootType::Table {
+            continue;
+        }
+        if a.dynamic.is_some() || a.offset >= 1 << 24 {
+            out.insert((rp.slot, u32::MAX));
+            continue;
+        }
+        let inst = p.blocks.get(site.0)?.insts.get(site.1)?;
+        let dwords = access_dwords(inst.name());
+        for k in a.offset / 32..=(a.offset + 4 * dwords - 1) / 32 {
+            out.insert((rp.slot, k));
+        }
+    }
+    for d in &res.descriptors {
+        for leaf in d.source.leaves() {
+            if let resource::Source::Built { address, .. } = leaf
+                && let Some(rp) = native.layout.get(address.param)
+                && rp.root == RootType::Table
+            {
+                out.insert((rp.slot, u32::MAX));
+            }
+        }
+    }
+    Some(out.into_iter().collect())
+}
+
+/// Dwords a scalar or global access of `name` reads (16 where unknown).
+fn access_dwords(name: &str) -> u32 {
+    for (suffix, n) in [("x16", 16), ("x8", 8), ("x4", 4), ("x3", 3), ("x2", 2)] {
+        if name.contains(suffix) {
+            return n;
+        }
+    }
+    if name.contains("dword") || name.contains("byte") || name.contains("short") { 1 } else { 16 }
 }
 
 impl HostShader {

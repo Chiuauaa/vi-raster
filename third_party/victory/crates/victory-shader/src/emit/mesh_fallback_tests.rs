@@ -399,3 +399,67 @@ fn indirect_fallback_draws_each_record() {
     }
     assert!(ran > 0 || Host::new(false).is_err(), "no device ran");
 }
+
+/// The triangle mesh program of `mod.rs` behind `s_mov_b32 m0, request` and
+/// `s_sendmsg(GS_ALLOC_REQ)` (`request = vertices | primitives << 12`), in
+/// the fallback's compute form, with `VICTORY_MESH_DYN_COUNTS` set to `dyn_counts`.
+fn requesting_fallback(request: u32, dyn_counts: bool) -> MeshFallback {
+    let (bytes, mut native) = triangle_mesh_program(TRIANGLE, 4.0);
+    let prefix = [
+        0xBEFC_03FFu32, // s_mov_b32 m0, literal
+        request,
+        0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+    ];
+    let mut code: Vec<u8> = prefix.iter().flat_map(|w| w.to_le_bytes()).collect();
+    code.extend_from_slice(&native.code);
+    native.code = code;
+    let c = Container::parse(&bytes).unwrap();
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    super::with_mesh_dyn_counts(dyn_counts, || emit_mesh_compute(&c, &native, &p, &st, &io, &res))
+        .unwrap_or_else(|e| panic!("{request:#x}: {e}"))
+}
+
+/// With `VICTORY_MESH_DYN_COUNTS=1` the compute form culls by the counts the
+/// program asks for, as the console's hardware drops what lies past them:
+/// with one primitive of three vertices the triangle (0, 1, 2) covers the
+/// target; with no primitive, or two vertices (its corner 2 past them),
+/// nothing is lit. Without the switch the counts are the declared maxima and
+/// it is drawn every time; the two forms differ, and dxil.dll takes both.
+#[test]
+fn fallback_culls_past_the_requested_counts() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const DRAWN: u32 = 3 | 1 << 12;
+    for request in [DRAWN, 3, 2 | 1 << 12] {
+        let plain = requesting_fallback(request, false);
+        let counted = requesting_fallback(request, true);
+        assert_ne!(plain.cs.dxil, counted.cs.dxil, "{request:#x}: the switch changed nothing");
+        validate("compute form with dynamic counts", &counted.cs.dxil);
+    }
+    let ps = constant_ps();
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for request in [DRAWN, 3, 2 | 1 << 12] {
+            for (dyn_counts, drawn) in [(false, true), (true, request == DRAWN)] {
+                let f = requesting_fallback(request, dyn_counts);
+                let texels = fallback_draw(&host, &f, &ps, 1)
+                    .unwrap_or_else(|e| panic!("{label}, {request:#x}: {e}"));
+                let lit = texels.iter().filter(|t| t[3] != 0.0).count();
+                if drawn {
+                    assert_eq!(lit, 256, "{label}, {request:#x}, dynamic {dyn_counts}: {lit} of 256 texels lit");
+                } else {
+                    assert_eq!(lit, 0, "{label}, {request:#x}: a primitive past the counts lit texels");
+                }
+            }
+        }
+        eprintln!("{label}: fallback culled past the requested counts");
+        ran += 1;
+    }
+    assert!(ran > 0 || Host::new(false).is_err(), "no device ran");
+}

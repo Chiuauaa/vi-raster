@@ -47,6 +47,11 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
+    /// With `VICTORY_TABLE_NAMED_ONLY=1` ([`TablePlan::with_reads`]): the
+    /// descriptors of this table the program can read, sorted, and a
+    /// fingerprint of them for the table's key; `None`: any (a computed
+    /// index, an index from root constants, or not known).
+    named: Option<(Vec<u32>, u64)>,
 }
 
 impl TablePlan {
@@ -68,6 +73,7 @@ impl TablePlan {
                 entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                named: None,
             })
             .collect();
         let mut direct = Vec::new();
@@ -91,7 +97,63 @@ impl TablePlan {
         }
         Self { groups, direct }
     }
+
+    /// With `VICTORY_TABLE_NAMED_ONLY=1`: what the program can read of each
+    /// table (`victory_shader::emit::table_reads_of`; `None`: not known), so
+    /// that a table made afresh is made of those slots alone. The slots the
+    /// used-resource list names are always among them.
+    pub(crate) fn with_reads(mut self, reads: Option<&[(u8, u32)]>) -> Self {
+        let Some(reads) = reads.filter(|_| table_named_only()) else {
+            return self;
+        };
+        for group in &mut self.groups {
+            group.named = named_slots(group.slot, &group.by_descriptor, !group.indexed.is_empty(), reads);
+        }
+        self
+    }
 }
+
+/// `VICTORY_TABLE_NAMED_ONLY=1`: a descriptor table made afresh for a draw
+/// or dispatch is made of the slots its program can read
+/// ([`TablePlan::with_reads`]), not of every slot up to the last its
+/// used-resource list names; off unless `1`. A table made so is kept for
+/// programs that read the same slots only (their fingerprint is in its key).
+/// From itzwayago/VIctory-Tux (94656e7, which instead fills slots on demand
+/// in a table another program reuses), measured there on an RTX 2060 SUPER /
+/// i5-11400F under Proton: ~82,000 table slots a frame not made.
+pub(crate) fn table_named_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_NAMED_ONLY").is_some_and(|v| v == "1"))
+}
+
+/// The slots of table `slot` a program reads: those its entries name and
+/// those `reads` names, sorted, with their fingerprint; `None` where any may
+/// be read (`u32::MAX` in `reads`, or indices from root constants).
+fn named_slots(slot: u8, entries: &[(u32, usize)], indexed: bool, reads: &[(u8, u32)]) -> Option<(Vec<u32>, u64)> {
+    if indexed {
+        return None;
+    }
+    let mut named: Vec<u32> = entries.iter().map(|d| d.0).collect();
+    for &(_, k) in reads.iter().filter(|r| r.0 == slot) {
+        if k == u32::MAX {
+            return None;
+        }
+        named.push(k);
+    }
+    named.sort_unstable();
+    named.dedup();
+    // FNV-1a over the slots: tells one set from another in the table's key.
+    let mut fp = 0xcbf2_9ce4_8422_2325u64;
+    for &k in &named {
+        for b in k.to_le_bytes() {
+            fp = (fp ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some((named, fp))
+}
+
+/// Since the start: tables made named-only, and the slots they left unmade.
+static NAMED_ONLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl TableGroup {
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
@@ -696,6 +758,25 @@ pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
 
+/// [`HEAP_ROUND`] unless `VICTORY_HEAP_ROUND` says another power of two up
+/// to 64: with 64 a pass looks again at a 64th of the unwritten slots instead
+/// of a 16th (5,200 of 83,000), and a view of a released resource that no
+/// write tells of is found 4x later. itzwayago/VIctory-Tux's default is 64;
+/// with its `VICTORY_LATE_WAIT=3` it measured it worse (-17 %), so here it is
+/// only an experiment.
+fn heap_round() -> u64 {
+    static ROUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ROUND.get_or_init(|| parse_heap_round(std::env::var("VICTORY_HEAP_ROUND").ok().as_deref()))
+}
+
+/// [`heap_round`] of the switch's value: rounded up to a power of two, 1 to 64.
+fn parse_heap_round(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .map_or(HEAP_ROUND, |n| n.next_power_of_two().min(64))
+}
+
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
 /// them at every sixteenth pass, as before).
@@ -753,7 +834,19 @@ impl<T> HeapRanges<T> {
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{HEAP_ROUND, HeapRanges, parse_heap_round};
+
+    /// `VICTORY_HEAP_ROUND`: 16 unless set, else a power of two up to 64.
+    #[test]
+    fn the_heap_round_is_a_power_of_two_up_to_64() {
+        assert_eq!(parse_heap_round(None), HEAP_ROUND);
+        assert_eq!(parse_heap_round(Some("0")), HEAP_ROUND);
+        assert_eq!(parse_heap_round(Some("x")), HEAP_ROUND);
+        assert_eq!(parse_heap_round(Some("64")), 64);
+        assert_eq!(parse_heap_round(Some("33")), 64);
+        assert_eq!(parse_heap_round(Some("500")), 64);
+        assert_eq!(parse_heap_round(Some("1")), 1);
+    }
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
@@ -970,15 +1063,16 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let round = heap_round();
+    let all = *passes == 0 || (*passes % round == 0 && !heap_spread());
     let slots = if all {
         ranges.0.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        let (part, parts) = ((*passes % round) as u32, round as u32);
         ranges.forget_part(part, parts);
-        let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+        let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
         slots
     } else {
@@ -2215,12 +2309,15 @@ impl State {
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
     fn heap_strides(&self, list: &HostList) -> Option<u64> {
+        // (Without a view heap set on the list: the one lent to tables, as
+        // in itzwayago/VIctory-Tux 94656e7.)
         let heap = self
             .heaps
             .iter()
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+            .find(|h| !h.samplers())
+            .or_else(|| crate::descriptor::lent_heap().map(|h| crate::descriptor::heap(h as This)))?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
@@ -4090,6 +4187,10 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
+                // (Made of some slots only: for programs that read those.)
+                if let Some((_, fp)) = &group.named {
+                    h.add([0x6e61_6d65, *fp as u32, (*fp >> 32) as u32]);
+                }
                 (table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
@@ -4174,9 +4275,23 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            // `VICTORY_TABLE_NAMED_ONLY=1`: only the slots the program reads.
+            let named = group.named.as_ref().map(|(named, _)| named.as_slice());
+            if let Some(named) = named {
+                let skipped = u64::from(n).saturating_sub(named.iter().filter(|&&k| k < n).count() as u64);
+                NAMED_ONLY[0].fetch_add(1, Ordering::Relaxed);
+                let all = NAMED_ONLY[1].fetch_add(skipped, Ordering::Relaxed) + skipped;
+                let tables = NAMED_ONLY[0].load(Ordering::Relaxed);
+                if tables.is_power_of_two() && tables >= 1024 {
+                    tracing::info!(tables, slots_not_made = all, "VICTORY_TABLE_NAMED_ONLY: tables made of the slots their programs read");
+                }
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
+                if named.is_some_and(|named| named.binary_search(&k).is_err()) {
+                    continue;
+                }
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
@@ -5391,7 +5506,22 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{named_slots, staging_budget_per_frame};
+
+    /// The slots a table is made of with `VICTORY_TABLE_NAMED_ONLY=1`: those
+    /// the entries and the program's reads name; any where one is read at a
+    /// computed offset or picked by root constants; another set, another key.
+    #[test]
+    fn named_tables_take_the_slots_read() {
+        let entries = [(0, 0), (3, 1)];
+        let (named, fp) = named_slots(2, &entries, false, &[(2, 5), (1, 9), (2, 3)]).unwrap();
+        assert_eq!(named, [0, 3, 5]);
+        assert_eq!(named_slots(2, &entries, false, &[(2, u32::MAX)]), None);
+        assert_eq!(named_slots(2, &entries, true, &[]), None);
+        let (fewer, other) = named_slots(2, &entries, false, &[]).unwrap();
+        assert_eq!(fewer, [0, 3]);
+        assert_ne!(fp, other);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

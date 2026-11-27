@@ -150,11 +150,32 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
     // frame, `targets_room_kept`) a fixed 4 GB would overfill an 8 GB card. Card memory past the budget moves
     // into the PC's, which over PCIe 3.0 costs more than on the cards the presets were measured on.
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
-    // The launcher's 8 GB preset is 512 MB of buffer copies and 85 % (measured on an RTX 5060 8 GB, PCIe 5.0:
-    // crates/anyxboxx-launcher/src/options.rs); textures stop at 80 % here for PCIe 3.0. Unmeasured.
-    ("VICTORY_CARD_BUFFERS_MB", "512"),
+    // Card copies of title buffers from 256 KiB (not 1 MiB), up to 1 GiB of them: measured by itzwayago/VIctory-Tux
+    // on an RTX 2060 SUPER 8 GB (PCIe 3.0 x16, BAR1 256 MiB, as here) / i5-11400F under Proton, not on Pascal/i3:
+    // 0 buffers refused; 64 KiB flooded the budget there (6x the card's hash/compare passes, 128 refused).
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
+    ("VICTORY_CARD_BUFFERS_MB", "1024"),
+    // Textures stop at 80 % of the card's budget for PCIe 3.0 (VIctory-Tux: 92 %, with the mip drop below). Unmeasured.
     ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
+    // Textures of 2048x2048 or more start one level down on the card (victory-gpu resource.rs `texture_mip_drop`):
+    // VIctory-Tux's 8 GB profile, measured there (RTX 2060 SUPER / i5-11400F Linux, not on Pascal/i3): no textures
+    // refused for room, steady card memory ~7.8 -> ~7.2 GB, clean pictures by its account. Faces and the interface
+    // keep every level; `--override VICTORY_TEXTURE_MIP_DROP=0` turns it off.
+    ("VICTORY_TEXTURE_MIP_DROP", "1"),
+    ("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE", "2048"),
+    // New memory is not waited for until it is resident: Vulkan has no residency, and under Wine the wait stood
+    // 52 s in all in VIctory-Tux's runs (measured there, RTX 2060 SUPER / i5-11400F Linux, not on Pascal/i3).
+    ("VICTORY_WAIT_RESIDENT", "0"),
+    // Renderer port 2 (victory-gpu port_descriptors.rs): the view heap's slots are told by the title's stores and
+    // copies instead of looked for on its pages each frame. With the copy functions Wine's CRT and ntdll hand out
+    // (memcpy_s, RtlCopyMemory..., also through GetProcAddress) wrapped too, measured by VIctory-Tux (RTX 2060 SUPER
+    // / i5-11400F Linux, not on Pascal/i3): desc heap sync 15.1 -> 3.4 ms a frame, 0.00 records missed a frame.
+    // The fallback keeps this tree's budget (16 pages every 8 frames; VIctory-Tux: 2 every 32).
+    ("VICTORY_PORT_DESCRIPTORS", "1"),
+    // Texture read-backs (the water maps the title's CPU reads) tiled into title memory on a thread of their own,
+    // not on the one that lands submissions (victory-gpu texback.rs): on by default in VIctory-Tux, part of its
+    // copy-back cut 24.7 -> 6.1-12.3 ms (RTX 2060 SUPER / i5-11400F Linux, not on Pascal/i3).
+    ("VICTORY_TEXBACK_ASYNC", "1"),
     // Host RAM (16 GB): idle copies of title-memory windows capped once the process is under memory pressure
     // (shadow.rs `window_budget`, Watch/High bands only), spare snapshot buffers fewer. Unmeasured.
     ("VICTORY_WINDOW_BUDGET_MB", "1024"),

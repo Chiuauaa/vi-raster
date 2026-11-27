@@ -472,6 +472,37 @@ fn linux_nvidia_carries_the_m1lk_ports_it_measured() {
 }
 
 #[test]
+fn linux_nvidia_carries_the_victory_tux_ports_it_measured() {
+    // Ported from itzwayago/VIctory-Tux (measured there on an RTX 2060 SUPER / i5-11400F under Proton).
+    for pair in [
+        ("VICTORY_PORT_DESCRIPTORS", "1"),
+        ("VICTORY_TEXBACK_ASYNC", "1"),
+        ("VICTORY_TEXTURE_MIP_DROP", "1"),
+        ("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE", "2048"),
+        ("VICTORY_WAIT_RESIDENT", "0"),
+        ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
+    ] {
+        assert!(LINUX_NVIDIA.contains(&pair), "{pair:?}");
+    }
+    // Not carried: unmeasured here, or needing what the profile leaves out (the relay's late wait).
+    for key in [
+        "VICTORY_CARD_BUFFERS_MIN_MB",
+        "VICTORY_ASYNC_SUBMIT",
+        "VICTORY_PORT_CONSTANTS",
+        "VICTORY_MESH_DYN_COUNTS",
+        "VICTORY_SKIP_RT",
+        "VICTORY_SLOT_BIAS",
+        "VICTORY_TABLE_NAMED_ONLY",
+        "VICTORY_HEAP_ROUND",
+    ] {
+        assert!(LINUX_NVIDIA.iter().all(|(k, _)| *k != key), "{key} stays unset");
+    }
+    let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-amd"]));
+    assert_eq!(value(&env, "VICTORY_TEXBACK_ASYNC"), None, "other profiles keep VIctory's default");
+    assert_eq!(value(&env, "VICTORY_TEXTURE_MIP_DROP"), None, "other profiles keep VIctory's default");
+}
+
+#[test]
 fn linux_nvidia_keeps_ray_tracing_off_and_the_texture_check_on_the_cards_budget() {
     for key in ["VICTORY_BVH_BUILDER", "VICTORY_RT_RESOLVE", "VICTORY_ACTIVATE_RAYS", "VICTORY_TEXTURE_BUDGET_MB"] {
         assert!(LINUX_NVIDIA.iter().all(|(k, _)| *k != key), "{key} must stay unset");
