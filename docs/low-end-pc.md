@@ -26,6 +26,7 @@ threads. Everything below cuts the layer's share; whether the title fits is meas
 | `rdpru` replaced by `rdtsc; nop` at its first fault (`VICTORY_PATCH_RDPRU=0` to emulate each time) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test running the patched code |
 | Console-only instruction decoder rewritten from the Intel and AMD encodings (XCL's GPL-2.0-only copy removed); fixes a `clzero` loop taken from a `cmp` without rax, and loops behind segment prefixes | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 unit tests; same answers as the old decoder on 3 million generated inputs apart from those two fixes |
 | Zero-copy title memory under Wine/vkd3d-proton, opt-in: the page pool's views opened in place through a view of ours (`VICTORY_INPLACE_VIEWS=1`, with `VICTORY_INPLACE=1` or `2`); off in every profile | `third_party/victory/crates/victory-gpu/src/inplace/wine.rs`, `inplace.rs`; `LINUX_NVIDIA_ZERO_COPY` in `crates/anyxboxx/src/run/settings.rs` | unit tests (verdict, chunk lines) and WARP tests (written, not yet compiled); not measured in the game |
+| From [M1LK](https://github.com/3cvil/M1LK): write-combining copy-back skipped (`VICTORY_SKIP_WC_BACK=1`), the title's watchdog disarmed (`VICTORY_NO_WATCHDOG=1`), both in the `linux-nvidia` profile only; clear rectangles sent in batches of 16 (every GPU, same result) | `third_party/victory/crates/victory-gpu/src/wc_back.rs`, `host.rs`, `list.rs`; `victory-hle/src/modules/xmem.rs`; `victory-loader/src/watchdog.rs`; `apps/victory/src/run.rs` | unit tests (written, not yet compiled); measured by M1LK on Windows (below), not on Linux |
 
 ## Day-one settings to try (Windows first)
 
@@ -163,6 +164,62 @@ What to measure: the self-test lines (`in place views self-test:`), then every t
 in place` / `view memory in place` lines (regions, MB pinned, buffers placed, why asks were turned down, the
 look's verdicts); against a run without the switches: process private bytes and working set, CPU per thread of
 our workers, frame time, and the picture (wrong geometry or flicker means stale or other memory).
+
+## Ported from M1LK (measured there on Windows, not here)
+
+[3cvil/M1LK](https://github.com/3cvil/M1LK) (GPL-3.0-or-later) is a VIctory fork tuned for an RTX 4060 Laptop 8 GB,
+i5-12500H and 16 GB under Windows, with a log of 41 scripted test runs (median 4-5 fps walking, Series S,
+`--no-rt`; the CPU side is the limit, as here). Its switches are named `M1LK_*` and read as `VICTORY_*` inside;
+ours keep the `VICTORY_*` names.
+
+| Switch | What it does | M1LK's measurement | Here |
+| --- | --- | --- | --- |
+| `VICTORY_SKIP_WC_BACK=1` | What shaders wrote to a card copy of memory the title reserved write-combining (it hardly reads it back) is not fetched into title memory; ranges not wholly inside one such reservation are fetched as before. Stale bytes are possible where the CPU writes part of a piece the card wrote. | test 5: copy-back 170 → 28 ms a frame, median 2.8 → 3.6 fps; kept in every later run | ported; on in `linux-nvidia` (`--override VICTORY_SKIP_WC_BACK=0` turns it off) |
+| `VICTORY_NO_WATCHDOG=1` | Two byte-checked patches (build 1.0.2.1; left alone, said so, if the bytes differ) stop the title's watchdog from ending the run when its main thread stalls about 30 s. | on by default in M1LK's launcher; its 20-minute runs had it. A third patch (stopping the watchdog thread) was reverted there: the title never rendered | ported; on in `linux-nvidia` |
+| clear batches of 16 | Render-target and depth clears with many rectangles are split into calls of 16: NVIDIA's Windows driver aborts the process at 64 or more | test 8 (with the format fix below): no more device removal | ported, every GPU (same result) |
+| `M1LK_LOWCOMMIT_BACKOFF=1` | Texture uploads deferred and look-ahead staging capped when commit is low | test 38: 4.7 vs 4.5 fps walking, peak RAM -0.4 GB, within noise | not ported: our base already does it, on by default (`victory-gpu/src/residency.rs`: `admit_texture_pass`, `allocation_error`, `prefetch_limit`) |
+| `M1LK_COPY_PLAIN=1` | Host copies read title memory in place, a fault handler falling back to the kernel read | test 35: copies 86 → 72 ms a frame, same fps | not ported: our base's `VICTORY_SAFE_COPY` (on by default, `safecopy.rs`) is the same idea |
+| `M1LK_RAM_SWEEP`, `M1LK_RAM_TRIM_MB` | Shorter idle times for host copies in the Watch/High RAM bands; trimming idle list pools | no isolated measurement | not ported: our window budget (`VICTORY_WINDOW_BUDGET_MB`, in the profile) and `residency::pressured` cover the bands; working-set trimming does little under Wine |
+| `M1LK_SECTION_MB=2` | Physical memory in 2 MB sections | merged build (test 4) | not ported: M1LK itself turns it off under Wine |
+| `M1LK_TEXTURE_MIP_DROP*`, `M1LK_TEXTURE_MIP_CAP` | Drops the top texture levels (softer surfaces, less memory) | tests 1-4 with other changes; no isolated measurement | not ported: it touches texture creation, copies and views across four files; worth a session of its own with a build |
+| `--sparse-textures` | Sets `VICTORY_LEVELS_ON_DEMAND=1` | not measured alone | already ours (`victory-gpu/src/tiles.rs`), off by default |
+
+What M1LK learned about in-place memory: its `M1LK_INPLACE=1` (test 16) walked at 2.6 fps against about 4, but in
+a heavier scene (10.6k against 5.9k draws a frame), so not comparable; the picture was clean. Its in-place
+constants heap (tests 22, 24, 39) never engaged (0 regions: the heap is split across sections) and gave nothing.
+Its GPU detiling (tests 25, 40) scrambled one tiling layout and did not lower texture time. The lesson it draws:
+free RAM at launch predicts the result better than any of these switches (run-to-run noise about 0.5-1 fps).
+
+### Series S black picture: what M1LK found
+
+M1LK had a black picture in the world on Series S with the menus missing (test 9), fixed in test 10 by commit
+[1dd14db5](https://github.com/3cvil/M1LK/commit/1dd14db5) ("Series S picture"), after a device-removal fix in
+[485d2711](https://github.com/3cvil/M1LK/commit/485d2711) (test 8):
+
+1. **Device removal (485d2711).** On Series S the title renders into a full-screen R9G9B9E5 target, which no PC
+   GPU draws into. M1LK stands in R11G11B10_FLOAT (same 32 bits a texel), or RGBA16F, only when the card reports
+   the original unsupported (`VICTORY_RGB9E5_HOST=0` restores it), and drops the draws of a render-target format
+   the host cannot draw into instead of removing the device. **Ours** already stands in RGBA16F for R9G9B9E5
+   (`victory-gpu/src/resource.rs` `target_format`), and the clear batching came with that commit (ported).
+2. **Both present planes (1dd14db5).** The Series S present has two planes, the scene and the interface, read at a
+   72-byte stride and composited. **Ours** already does it (`compose.rs`, `queue.rs` `RetailPlane`,
+   `VICTORY_PLANES`, on by default).
+3. **The upscaler (1dd14db5).** On Series S the title renders at 1280x720 and upscales with FidelityFX compute
+   passes shipped as console machine code (`ACCC` containers) that M1LK could not translate then: their pipelines
+   were dropped and the upscaled image was never written, so the world stayed black. M1LK made Series S default
+   to its own host upscaler (`VICTORY_UPSCALER=spatial`, through an HLE of `amd_fidelityfx_loader_xbox.dll`:
+   `victory-hle/src/modules/fidelityfx.rs`, `ffx_ours.rs`, `victory-gpu/src/upscale.rs`, `external.rs`). Later
+   (test 11) it translated the `ACCC` shaders and used the title's own upscaler instead (`M1LK_UPSCALER=6`).
+   **Ours** has no FidelityFX HLE (not ported: about 1,500 lines against APIs our base does not have, too much to
+   write without a build), but it already translates `ACCC`/`FSPX` compute programs
+   (`victory-shader/src/native.rs` `fspx_program`) and has the picker patch `VICTORY_UPSCALER=6|7`
+   (`victory-loader/src/resolution.rs`).
+
+So for the GTX 1070's black world with the interface showing in Series S mode, the cheap checks are, in order:
+the log for dropped or failed pipelines of the upscaler's compute shaders (an `ACCC`/`FSPX` container) and for
+skipped draws of an unsupported render-target format; then a run with `--override VICTORY_UPSCALER=6` (the title's
+own upscaler in place of FidelityFX) and one with `VICTORY_UPSCALER=7`. A picture with `6` and not without it
+points to the FidelityFX passes, as in M1LK. Not tried here yet.
 
 ## What to measure first (diagnostics build)
 

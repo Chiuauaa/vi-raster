@@ -229,6 +229,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // The title's watchdog (VICTORY_NO_WATCHDOG, off without it).
+        // SAFETY: as above.
+        unsafe { victory_loader::watchdog::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
