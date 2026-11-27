@@ -52,9 +52,22 @@ pub(crate) const BARY_NAME: &str = "VICTORYBARY";
 /// The constant inputs such a pixel shader reads in place of
 /// `GetAttributeAtVertex` for vertex 1 and 2 (index 0 is not used: vertex
 /// 0, the provoking one, is the constant element itself). The index of
-/// one is the register of the element it copies; this vertex shader writes
-/// that register's columns of the primitive's vertex 1 or 2.
+/// one is [`copy_index`] of the register and first column of the element
+/// it copies; this vertex shader writes those columns of the primitive's
+/// vertex 1 or 2.
 pub(crate) const VERTEX_NAMES: [&str; 3] = ["VICTORYVTXA", "VICTORYVTXB", "VICTORYVTXC"];
+
+/// The semantic index of the copy of the element at `row` from column
+/// `col`: one register can hold several elements (xyz and w, say), and two
+/// copies of one name and index would be linked to one output.
+pub(crate) fn copy_index(row: u32, col: u8) -> u32 {
+    row * 4 + u32::from(col)
+}
+
+/// The register and first column a copy's index names ([`copy_index`]).
+fn copy_place(index: u32) -> (u32, u8) {
+    (index / 4, (index % 4) as u8)
+}
 
 /// Input registers of a pixel shader.
 pub(crate) const INPUT_ROWS: u32 = 32;
@@ -300,7 +313,8 @@ fn bary_outputs(layout: &MeshLayout, wanted: &[SigElement]) -> Vec<(SigElement, 
         let source = if w.name == BARY_NAME {
             Source::Bary
         } else if let Some(k) = VERTEX_NAMES[1..].iter().position(|n| *n == w.name) {
-            let dwords = vertex_dwords(layout, w.index, w.col, w.cols);
+            let (row, col) = copy_place(w.index);
+            let dwords = vertex_dwords(layout, row, col, w.cols);
             Source::Corner { k: k as u32 + 1, dwords }
         } else {
             continue;

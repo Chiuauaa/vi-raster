@@ -96,8 +96,14 @@ partagé par plusieurs triangles. La clé de traduction change, donc la premièr
 Première partie avec eux (2026-11-27 21:25 UTC, mesuré) : 282 pipelines de dessin du repli faits, 3 encore refusés
 (les trois mêmes pixel shaders qu'avant), puis après 3 min le processus est mort dans le pilote
 (`vkCreateGraphicsPipelines Exception 0xc0000005 in Unix call`) en faisant un pipeline refusé auparavant (l'un des
-deux en cours). Lequel, pas encore trouvé. Pas les registres d'entrée : une paire synthétique du repli qui utilise
-les 32 rangées, avec et sans les remplaçants, est faite sur la carte. `VICTORY_PIPELINE_TRACE=1` écrit chaque
+deux en cours). Trouvé grâce à la trace (partie de 21:43 UTC, mesuré) : `[mesh 41b1fbed3ee9b8ff, pixel
+b36c288fccc767b0]`. Cause : un registre qui porte deux éléments (xyz et w, par exemple) recevait deux copies de même
+nom et même index (le registre seul), donc vkd3d-proton reliait une copie à la sortie de l'autre (« Input signature
+element VICTORYVTXC4 (reg 27, mask 0x8) not compatible with VICTORYVTXC4 (reg 18, mask 0x7) ») : il refusait trois
+de ces pipelines (les trois qui restaient) et le pilote mourait en faisant le quatrième. L'index d'une copie vaut
+maintenant registre x 4 + première colonne ; version 3 du traducteur, donc les traductions en cache sont refaites.
+Pas les registres d'entrée : une paire synthétique du repli qui utilise les 32 rangées, avec et sans les
+remplaçants, est faite sur la carte. `VICTORY_PIPELINE_TRACE=1` écrit chaque
 pipeline graphique avant et après sa création : celui où meurt le pilote est le dernier sans son « made » ;
 `VICTORY_BARY_STANDINS=0` coupe les remplaçants (refusés comme avant).
 

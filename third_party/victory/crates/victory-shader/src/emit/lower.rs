@@ -12230,20 +12230,22 @@ impl<'a> Lower<'a> {
     /// The constant input that stands in for vertex `k` (1 or 2) of the
     /// constant element `id` on a host without barycentrics: the same
     /// columns, named [`super::mesh_fallback::VERTEX_NAMES`]`[k]` with
-    /// the element's register as its index, which the mesh fallback's
-    /// vertex shader fills from vertex `k` of its primitive.
+    /// [`super::mesh_fallback::copy_index`] of the element's register and
+    /// first column as its index (unique: a register can hold several
+    /// elements), which the mesh fallback's vertex shader fills from
+    /// vertex `k` of its primitive.
     fn vertex_copy(&mut self, id: usize, k: u8) -> Option<usize> {
         let name = *super::mesh_fallback::VERTEX_NAMES.get(usize::from(k))?;
         let of = self.s.inputs[id].clone();
-        let row = of.row?;
-        let same = |e: &SigElement| e.name == name && e.index == row && e.col == of.col;
+        let index = super::mesh_fallback::copy_index(of.row?, of.col);
+        let same = |e: &SigElement| e.name == name && e.index == index;
         if let Some(copy) = self.s.inputs.iter().position(same) {
             return Some(copy);
         }
         let spare = self.spare_input_row()?;
         self.s.inputs.push(SigElement {
             name: name.into(),
-            index: row,
+            index,
             interp: 1,
             row: Some(spare),
             usage: 0,

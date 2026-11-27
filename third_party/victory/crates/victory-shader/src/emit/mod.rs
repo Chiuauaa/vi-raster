@@ -3276,6 +3276,55 @@ mod barycentric_tests {
         validate(&shader);
     }
 
+    /// Two elements in one register (xy and zw), both read per vertex:
+    /// their copies take distinct indices (register x 4 + first column), and
+    /// the mesh fallback's vertex shader writes one output for each, where
+    /// the pixel shader reads it. One index for both linked one copy to the
+    /// other's output: vkd3d-proton refused some such pipelines and the
+    /// NVIDIA driver died making another (2026-11-27, GTX 1070).
+    #[test]
+    fn copies_of_one_registers_elements_are_told_apart() {
+        let words = [
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC80C_0200, // v_interp_p1_f32 v3, v0, attr0.z
+            v_add_f32(2, 2, 3),
+            exp_mrt0(2)[0],
+            exp_mrt0(2)[1],
+            0xBF81_0000,
+        ];
+        let xy = container::SigElement { cols: 2, ..element("TEXCOORD", 0, 0) };
+        let zw = container::SigElement { col: 2, cols: 2, ..element("NORMAL", 0, 0) };
+        let shader = without_barycentrics(|| pixel_with_inputs(&words, PERSP_CENTER, &[xy.clone(), zw.clone()]))
+            .unwrap();
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0, "Barycentrics feature declared");
+        let name = mesh_fallback::VERTEX_NAMES[1];
+        let mut copies: Vec<_> = inputs.iter().filter(|e| e.name == name).map(|e| (e.index, e.col, e.cols)).collect();
+        copies.sort();
+        assert_eq!(copies, [(0, 0, 2), (2, 2, 2)], "{inputs:?}");
+        validate(&shader);
+
+        // The mesh program's vertex outputs: the same register, position at 1.
+        let position = container::SigElement { kind: 3, ..element("SV_Position", 3, 1) };
+        let layout = mesh_fallback::MeshLayout {
+            threads: 32,
+            max_vertices: 32,
+            max_primitives: 32,
+            vertex: vec![xy, zw, position],
+            primitive: Vec::new(),
+        };
+        let vs = mesh_fallback_vs(&layout, Some(&shader.dxil)).unwrap();
+        validate(&vs);
+        let c = Container::parse(&vs.dxil).unwrap();
+        let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        for (index, col) in [(0, 0), (2, 2)] {
+            let want = inputs.iter().find(|e| e.name == name && e.index == index).unwrap();
+            let out = outputs.iter().find(|e| e.name == name && e.index == index);
+            let out = out.unwrap_or_else(|| panic!("no {name}{index} output: {outputs:?}"));
+            assert_eq!((out.row, out.col, out.cols), (want.row, col, 2), "{out:?}");
+        }
+    }
+
     /// Without host barycentrics, a first half reads vertices 1 and 2 of
     /// its attribute from constant copies (vertex 0 from the attribute
     /// itself) instead of `GetAttributeAtVertex`.

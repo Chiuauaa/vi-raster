@@ -466,14 +466,14 @@ fn fallback_culls_past_the_requested_counts() {
 
 /// A pixel shader as one translated for a host without barycentrics
 /// reads it: the stand-in weights (`BARY_NAME`, perspective, row 5) and
-/// vertex 1's copy of TEXCOORD0 (`VERTEX_NAMES[1]`, index 1: TEXCOORD0's
-/// register; row 6). It writes (weights' sum, the copy's x, weight 1, 1).
+/// vertex 1's copy of TEXCOORD0 (`VERTEX_NAMES[1]`, index 4: register 1,
+/// column 0; row 6). It writes (weights' sum, the copy's x, weight 1, 1).
 fn bary_stand_in_ps() -> HostShader {
     use super::bitcode::{Attr, Bin, Term};
     use super::mesh_fallback::{BARY_NAME, VERTEX_NAMES};
     let mut s = super::shader::Shader::new(true);
     let bary = super::container::SigElement { cols: 3, ..element(BARY_NAME, 0, 2, 5, 7) };
-    let copy = super::container::SigElement { index: 1, ..element(VERTEX_NAMES[1], 0, 1, 6, 1) };
+    let copy = super::container::SigElement { index: 4, ..element(VERTEX_NAMES[1], 0, 1, 6, 1) };
     s.inputs = vec![element("SV_Position", 3, 4, 0, 0), element("TEXCOORD", 0, 2, 1, 0), bary, copy];
     s.outputs = vec![element("SV_Target", 16, 0, 0, 0xF)];
     let b = s.entry;
@@ -511,7 +511,7 @@ fn barycentric_stand_ins_take_the_pixel_shaders_registers() {
     let bary = outputs.iter().find(|e| e.name == BARY_NAME).unwrap();
     assert_eq!((bary.row, bary.cols), (Some(5), 3));
     let copy = outputs.iter().find(|e| e.name == VERTEX_NAMES[1]).unwrap();
-    assert_eq!((copy.row, copy.index), (Some(6), 1));
+    assert_eq!((copy.row, copy.index), (Some(6), 4));
 }
 
 /// Through the fallback the stand-in weights add up to 1 and vary over the

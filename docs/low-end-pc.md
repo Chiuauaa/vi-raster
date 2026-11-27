@@ -94,7 +94,12 @@ so the first run translates shaders again.
 First game run with them (2026-11-27 21:25 UTC, measured): 282 fallback draw pipelines made, 3 still refused (the
 same three pixel shaders as before), then after 3 min the process died in the driver
 (`vkCreateGraphicsPipelines Exception 0xc0000005 in Unix call`) while making a pipeline that was refused before
-(one of two in flight). Not yet found which. Not the input registers: a synthetic fallback pair using all 32 rows,
+(one of two in flight). Found with the trace (21:43 UTC run, measured): `[mesh 41b1fbed3ee9b8ff, pixel
+b36c288fccc767b0]`. Cause: a register holding two elements (xyz and w, say) got two copies of one name and index
+(the register alone), so vkd3d-proton linked one copy to the other's output ("Input signature element VICTORYVTXC4
+(reg 27, mask 0x8) not compatible with VICTORYVTXC4 (reg 18, mask 0x7)"): it refused three such pipelines (the three
+left) and the driver died making the fourth. A copy's index is now register x 4 + first column; translator version
+3, so cached translations are made again. Not the input registers: a synthetic fallback pair using all 32 rows,
 with and without the stand-ins, is made on the card. `VICTORY_PIPELINE_TRACE=1` logs each graphics pipeline before
 and after it is made, so the one the driver dies on is the last without its "made"; `VICTORY_BARY_STANDINS=0` turns
 the stand-ins off (refused as before).
