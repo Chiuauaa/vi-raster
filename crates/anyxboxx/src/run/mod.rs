@@ -27,6 +27,26 @@ pub enum Profile {
     Defaults,
 }
 
+/// The console model the title sees (`victory run --console`): device type and memory budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum Console {
+    /// Xbox Series X (VIctory's default).
+    #[default]
+    SeriesX,
+    /// Xbox Series S: the title's smaller render targets and memory budget.
+    SeriesS,
+}
+
+impl Console {
+    /// The arguments that select it on `victory run`: none for VIctory's default.
+    pub fn victory_args(self) -> &'static [&'static str] {
+        match self {
+            Console::SeriesX => &[],
+            Console::SeriesS => &["--console", "series-s"],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum XgMode {
     /// Serve the title from xg_xs.dll.
@@ -70,6 +90,9 @@ pub struct RunArgs {
     /// Launch profile whose variables are applied unless `--no-tuned-settings` is set.
     #[arg(long, alias = "Profile", value_enum, default_value_t = Profile::WindowsNvidia)]
     pub profile: Profile,
+    /// The console model the title sees (`series-s`: smaller render targets and memory budget).
+    #[arg(long, alias = "Console", value_enum, default_value_t = Console::SeriesX)]
+    pub console: Console,
     /// Picture first: windows and buffers read fresh each frame (about half the frame rate).
     #[arg(long, alias = "Quality")]
     pub quality: bool,
@@ -180,7 +203,7 @@ pub fn run(args: &RunArgs, repo: Option<&Path>) -> Result<i32, RunError> {
         );
         warm_or_fail(&mut victory.precompile_command(&args.game_dir, &env)?)?;
     }
-    status(&mut victory.game_command(&args.game_dir, &env), "victory")
+    status(&mut victory.game_command(&args.game_dir, &env, args.console), "victory")
 }
 
 fn warm_or_fail(command: &mut Command) -> Result<(), RunError> {

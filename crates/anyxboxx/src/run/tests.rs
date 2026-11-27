@@ -422,3 +422,20 @@ fn big_pools_come_after_the_tuned_set_and_before_quality_and_overrides() {
     );
     assert_eq!(value(&amd, "VICTORY_LAND_THREADS"), None);
 }
+
+#[test]
+fn the_console_model_reaches_victory_run_only_when_not_the_default() {
+    let exe = std::env::current_exe().unwrap();
+    let victory = Victory::prebuilt(&exe).unwrap();
+    let args_of = |console| {
+        victory
+            .game_command(std::path::Path::new("G"), &Vec::new(), console)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let x = args_of(parse(&["--game-dir", "G"]).console);
+    assert!(!x.iter().any(|a| a == "--console"), "{x:?}");
+    let s = args_of(parse(&["--game-dir", "G", "--console", "series-s"]).console);
+    assert_eq!(&s[s.len() - 2..], ["--console", "series-s"], "{s:?}");
+}

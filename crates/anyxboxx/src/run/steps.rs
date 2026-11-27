@@ -102,13 +102,14 @@ impl Victory {
         Ok(command)
     }
 
-    /// `victory run <game> --execute` with the game's environment.
-    pub fn game_command(&self, game_dir: &Path, env: &Env) -> Command {
+    /// `victory run <game> --execute [--console series-s]` with the game's environment.
+    pub fn game_command(&self, game_dir: &Path, env: &Env, console: super::Console) -> Command {
         let mut command = Command::new(&self.exe);
         command
             .arg("run")
             .arg(game_dir.join(GAME_EXE))
-            .arg("--execute");
+            .arg("--execute")
+            .args(console.victory_args());
         command.envs(pairs(env));
         command
     }

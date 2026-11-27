@@ -91,6 +91,7 @@ pub fn build_env_with_cpus(
         // The profile replaces the tuned set, so the base must not add it a second time.
         no_tuned_settings: true,
         profile: anyxboxx::run::Profile::Defaults,
+        console: anyxboxx::run::Console::default(),
         quality: false,
         overrides: Vec::new(),
         auto_a: false,

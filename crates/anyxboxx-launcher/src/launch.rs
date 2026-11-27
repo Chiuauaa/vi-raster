@@ -100,7 +100,7 @@ pub fn play_steps(plan: &Plan, warm_first: bool) -> Result<Vec<Step>, RunError> 
     } else if warm_first {
         steps.push(precompile_step(&victory, plan)?);
     }
-    let command = victory.game_command(&plan.game_dir, &plan.env);
+    let command = victory.game_command(&plan.game_dir, &plan.env, anyxboxx::run::Console::default());
     steps.push(match &plan.game_log {
         Some(log) => Step::detached("Running the game", command, log.clone()),
         None => Step::new("Running the game", command),

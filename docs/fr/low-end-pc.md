@@ -1,0 +1,70 @@
+# Cible PC modeste (branche `pascal-hdd-i3`)
+
+Objectif : la version Xbox Series 1.0.2.1 de GTA VI dans le monde à environ 25 i/s, en rastérisation (sans lancer
+de rayons), sur
+
+| Pièce | Machine | Ce que cela veut dire ici |
+| --- | --- | --- |
+| Processeur | Core i3-8100 : 4 cœurs, 4 threads, 3,6 GHz, sans turbo | la console a 8 cœurs Zen 2 / 16 threads (environ 7 pour le titre) ; pas de `clzero`, `clwb`, `rdpid`, `rdpru`, SSE4a, SHA |
+| Carte graphique | GeForce GTX 1070 8 Go (Pascal) | pas de mesh shaders (D3D12 tier none, pas de `VK_EXT_mesh_shader`), vagues de 32 voies |
+| Mémoire | 16 Go | la couche et le titre prennent 20 à 25 Go sur les machines mesurées |
+| Stockage | disques durs 5 400-7 200 tr/min (btrfs) ; le seul SSD porte les systèmes | la console lit en NVMe à 2,4 Go/s |
+| Système | CachyOS (Linux) et Windows 11 sur le SSD (13 Go libres) | sous Linux, VIctory passe par Proton/vkd3d-proton |
+
+Attente honnête : le travail processeur du titre seul a été mesuré à 30 i/s stables sans rien dessiner sur un
+processeur de bureau à 8 cœurs. Sur 4 threads sans SMT, ce travail seul tombe probablement sous 25 i/s dans le
+monde, avant les threads de la couche. Tout ce qui suit réduit la part de la couche ; la mesure du premier jour dira
+si le titre tient.
+
+## Fait sur cette branche
+
+| Changement | Où | Preuve |
+| --- | --- | --- |
+| Mode disque pour DirectStorage : démarrage dans l'ordre du disque (C-SCAN) sur 1 024 lectures en attente par file, au plus 2 lectures de fichier à la fois, décompression zlib/BCPack sur tous les workers ; `VICTORY_DSTORAGE_HDD=1` ou détection Windows de la pénalité de recherche | `third_party/victory/crates/victory-hle/src/modules/dstorage.rs` | 7 tests unitaires ; modèle Python sur le disque 5 400 tr/min de cette machine : 10,1 → 20,2 Mo/s en lectures aléatoires de 48 à 512 Kio (mesuré) |
+| Pools de workers 3/2/2 + 1 worker de pipelines sous 8 processeurs logiques (au lieu de 8/6/4 + 3) | `crates/anyxboxx/src/run/settings.rs` | tests unitaires ; pas mesuré dans le jeu |
+| `anyxboxx run --console series-s` transmis à `victory run` | `crates/anyxboxx/src/run/` | test unitaire |
+
+## Réglages à essayer le premier jour (Windows d'abord)
+
+Windows évite les coûts de Wine sur les exceptions, la surveillance d'écriture et le wineserver : sous Linux, la
+RX 9070 XT mesurée faisait 3,7 i/s là où les machines Windows de même classe dépassent 20. Les disques durs sont en
+btrfs : Windows a besoin de [WinBtrfs](https://github.com/maharmstone/btrfs) ou d'une partition NTFS pour lire le
+paquet.
+
+```powershell
+anyxboxx run --game-dir <votre paquet> --console series-s `
+  --override VICTORY_OUTPUT=1280x720 `
+  --override VICTORY_DSTORAGE_HDD=1 `
+  --override VICTORY_PORT_CONSTANTS=1
+```
+
+- `--console series-s` : le chemin Series S du titre (cibles de rendu plus petites, 7 776 Mio de mémoire titre au
+  lieu de 13,5 Gio).
+- `VICTORY_OUTPUT=1280x720` : le plus petit mode de sortie du titre ; son upscaler rend alors aux 2/3 (environ
+  853x480).
+- `VICTORY_PORT_CONSTANTS=1` : le tas de constantes de 185 Mo du titre ouvert en place (plus d'envoi de 17 Mo par
+  image, plus des ~6 000 remplissages de constantes par image côté processeur). Désactivé par défaut en amont :
+  vérifier le journal et l'image.
+- Les dessins par mesh shader (dont la végétation) sont abandonnés sur Pascal : l'image tourne quand même (comptés
+  dans `DROPPED`).
+
+## À mesurer d'abord (build diagnostics)
+
+1. Exceptions des instructions propres à la console : la ligne `a console CPU instruction this CPU lacks` et les
+   comptes par site. `rdpid`, `rdpru`, `clzero` seul et `extrq`/`insertq` SSE4a sont émulés à chaque passage
+   aujourd'hui ; `clwb`, `monitorx`/`mwaitx` et les boucles `clzero` sont patchés après la première faute.
+2. Les lignes de débogage `dstorage: last 5.0 s` : `mb_per_s`, `reading_workers`, `waiting`, avec et sans
+   `VICTORY_DSTORAGE_HDD=1`.
+3. Le processeur par thread (`VICTORY_PROFILE=<de>,<à>,<ms>,<fichier>`) : les threads du titre contre les nôtres.
+4. Ensemble de travail et défauts de page : à 16 Go, la pagination vers le disque coûterait plus que tout le reste.
+
+## Ensuite, dans l'ordre
+
+1. Patcher les instructions console restantes à leur première faute (`rdpru` → `rdtsc; nop` ; formes immédiates
+   SSE4a par un stub), une fois que l'étape 1 ci-dessus dit qu'elles sont chaudes.
+2. Réécrire `victory-loader/src/console_insn_decode.rs` : c'est une copie de `insn.rs` de XCL, GPL-2.0 seulement,
+   qu'un programme GPL-3.0-or-later ne peut pas inclure (règle 10 d'AGENTS.md).
+3. Mesh shaders sur Pascal : traduire les programmes mesh du titre en compute qui écrit des tampons de sommets et
+   de primitives, dessinés par un vertex shader de passage (la voie n exporte le sommet n et la primitive n, la
+   disposition est donc directe).
+4. Mémoire : plafonner les caches de shaders/pipelines et les tampons carte de la couche pour 16 Go.
