@@ -149,6 +149,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    decide_hdd(&file);
     let files = Files::new(file, Io::chosen());
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
     if stream_log::on() {
@@ -311,6 +312,218 @@ impl Io {
     }
 
     const DEFAULT: Io = Io::Handles;
+}
+
+/// Disk mode (`VICTORY_DSTORAGE_HDD`) for packages on a spinning disk: reads
+/// start in disk order (an elevator over the waiting reads of a queue, see
+/// [`elevator`]) and at most [`disk_reads`] file reads run at once
+/// ([`DiskGate`]), while inflating and unpacking stay on every worker. The
+/// console's storage and an SSD serve 48 KiB reads at random side by side;
+/// a disk head serves one place at a time, and a seek costs about as much
+/// as reading a megabyte, so many random reads at once mostly seek.
+///
+/// `1`: on; `0`: off; unset: on when the first file the title opens lies on
+/// a volume Windows says has a seek penalty (Wine does not say: set it).
+static HDD: AtomicBool = AtomicBool::new(false);
+static HDD_DECIDED: std::sync::Once = std::sync::Once::new();
+
+fn hdd() -> bool {
+    HDD.load(Ordering::Relaxed)
+}
+
+/// Decides [`HDD`] once, at the first file opened.
+fn decide_hdd(file: &std::fs::File) {
+    HDD_DECIDED.call_once(|| {
+        let (on, why) = match std::env::var("VICTORY_DSTORAGE_HDD")
+            .as_deref()
+            .map(str::trim)
+        {
+            Ok("1") => (true, "VICTORY_DSTORAGE_HDD=1"),
+            Ok("0") => (false, "VICTORY_DSTORAGE_HDD=0"),
+            _ => match seek_penalty(file) {
+                Some(true) => (true, "the volume has a seek penalty"),
+                Some(false) => (false, "the volume has no seek penalty"),
+                None => (false, "the host did not say whether the volume seeks"),
+            },
+        };
+        HDD.store(on, Ordering::Relaxed);
+        tracing::info!(
+            on,
+            why,
+            disk_reads = disk_reads(),
+            "dstorage: disk mode (VICTORY_DSTORAGE_HDD)"
+        );
+    });
+}
+
+/// Whether the volume holding `file` incurs a seek penalty (a spinning
+/// disk), as `IOCTL_STORAGE_QUERY_PROPERTY` answers; `None` if it does not.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
+        VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    let mut path = [0u16; 1024];
+    // SAFETY: a handle we own and a buffer of the given length.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            VOLUME_NAME_GUID,
+        )
+    } as usize;
+    if n == 0 || n >= path.len() {
+        return None;
+    }
+    // `\\?\Volume{guid}\dir\file` → `\\?\Volume{guid}` (no trailing
+    // backslash: that would open the root directory, not the volume).
+    let text = String::from_utf16_lossy(&path[..n]);
+    let end = text.find("}\\").map(|i| i + 1)?;
+    let volume: Vec<u16> = text[..end].encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated path; no access asked, which the query needs none of.
+    let device = unsafe {
+        CreateFileW(
+            volume.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if device == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    // SAFETY: plain data, filled in by the query.
+    let mut answer: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    let mut returned = 0u32;
+    // SAFETY: the device handle we opened; input and output of their sizes.
+    let ok = unsafe {
+        let ok = DeviceIoControl(
+            device,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&raw mut answer).cast(),
+            size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(device);
+        ok
+    };
+    (ok != 0 && returned as usize >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>())
+        .then_some(answer.IncursSeekPenalty)
+}
+
+/// File reads at once in disk mode (`VICTORY_DSTORAGE_DISK_READS`, default
+/// 2: one being served and the next queued in the disk, so the head never
+/// waits for us).
+fn disk_reads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_DISK_READS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2)
+            .clamp(1, 64)
+    })
+}
+
+/// At most `limit` holders at once.
+struct DiskGate {
+    held: Mutex<usize>,
+    free: Condvar,
+}
+
+impl DiskGate {
+    const fn new() -> DiskGate {
+        DiskGate {
+            held: Mutex::new(0),
+            free: Condvar::new(),
+        }
+    }
+
+    fn enter(&self, limit: usize) -> DiskTurn<'_> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        while *held >= limit {
+            held = self.free.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held += 1;
+        DiskTurn(self)
+    }
+}
+
+struct DiskTurn<'a>(&'a DiskGate);
+
+impl Drop for DiskTurn<'_> {
+    fn drop(&mut self) {
+        *self.0.held.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.free.notify_one();
+    }
+}
+
+static DISK: DiskGate = DiskGate::new();
+
+/// Waiting reads of a queue the elevator looks at
+/// (`VICTORY_DSTORAGE_ELEVATOR_WINDOW`, default 1,024). Measured on a
+/// 5,400 rpm laptop disk (4 GiB file, 3,000 reads of 48-512 KiB at random,
+/// page cache dropped, 4 workers): submission order 10.1 MB/s; disk order
+/// over 64 waiting reads 15.0, over 256 17.1, over 1,024 20.2.
+fn elevator_window() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_ELEVATOR_WINDOW")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1024)
+            .max(1)
+    })
+}
+/// Times the oldest waiting read of a queue may be passed over before it
+/// starts anyway, so a read behind the head is never left waiting long.
+const ELEVATOR_PATIENCE: u32 = 64;
+
+/// The index in `reads` (seq order) of the read to start in disk order:
+/// memory sources first, then the read nearest ahead of its file's head
+/// (where the last read started there ends), then, the sweep over, the
+/// lowest offset behind it (C-SCAN). A file not read yet counts from 0.
+/// After [`ELEVATOR_PATIENCE`] passes over the oldest, the oldest.
+fn elevator(reads: &VecDeque<(u64, Read)>, heads: &HashMap<usize, u64>, passed: u32) -> usize {
+    if passed >= ELEVATOR_PATIENCE {
+        return 0;
+    }
+    let cost = |r: &Request| {
+        if r.options & MEMORY_SOURCE != 0 {
+            return 0;
+        }
+        let head = heads.get(&(r.source as usize)).copied().unwrap_or(0);
+        if r.offset >= head {
+            1 + (r.offset - head)
+        } else {
+            (1 << 62) + r.offset
+        }
+    };
+    reads
+        .iter()
+        .take(elevator_window())
+        .enumerate()
+        .min_by_key(|(i, (_, read))| (cost(&read.request), *i))
+        .map_or(0, |(i, _)| i)
 }
 
 /// A file as the workers read it: the handle the title opened, and those
@@ -564,6 +777,10 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// Disk mode: where the last read started in each file ends.
+    heads: HashMap<usize, u64>,
+    /// Reads start in disk order ([`elevator`]); `None`: as [`hdd`] says.
+    disk_order: Option<bool>,
 }
 
 /// A queue's requests in the scheduler.
@@ -581,6 +798,8 @@ struct Lane {
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    /// Disk mode: starts since the oldest waiting read was last started.
+    passed: u32,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -622,6 +841,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    heads: HashMap::new(),
+                    disk_order: None,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -845,15 +1066,28 @@ impl Lanes {
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
+        let disk_order = self.disk_order.unwrap_or_else(hdd);
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let at = if disk_order {
+            elevator(&lane.reads, &self.heads, lane.passed)
+        } else {
+            0
+        };
+        let &(seq, Read { request, note }) = lane.reads.get(at)?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        lane.reads.remove(at);
+        lane.passed = if at == 0 { 0 } else { lane.passed + 1 };
+        if disk_order && request.options & MEMORY_SOURCE == 0 {
+            self.heads.insert(
+                request.source as usize,
+                request.offset + u64::from(request.source_size),
+            );
+        }
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -930,6 +1164,7 @@ impl Lane {
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
+            passed: 0,
         }
     }
 
@@ -1556,7 +1791,11 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        let error = match files.read_at(&mut out[done..], request.offset + done as u64) {
+        let read = {
+            let _turn = hdd().then(|| DISK.enter(disk_reads()));
+            files.read_at(&mut out[done..], request.offset + done as u64)
+        };
+        let error = match read {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => {
                 done += n;
@@ -2219,6 +2458,8 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            heads: HashMap::new(),
+            disk_order: None,
         }
     }
 
@@ -2228,6 +2469,165 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+    }
+
+    /// A raw read of `size` bytes at `offset` of file `file` (an id: only
+    /// the scheduler sees it).
+    fn read_from(lanes: &mut Lanes, id: u64, file: usize, offset: u64, size: u32) {
+        let r = request(
+            0,
+            std::ptr::null_mut(),
+            size as usize,
+            file as *const c_void,
+            offset,
+            size as usize,
+        );
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            note: Note::default(),
+        }));
+    }
+
+    /// Offsets of the reads `start` gives, each finished before the next.
+    fn started_offsets(l: &mut Lanes, n: usize) -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                let job = l.start().unwrap();
+                l.finish(&job, Ok(()));
+                job.request.offset
+            })
+            .collect()
+    }
+
+    #[test]
+    fn disk_mode_starts_reads_in_disk_order() {
+        let mut l = lanes(STAGING);
+        l.disk_order = Some(true);
+        l.lanes.insert(0, Lane::new(0, 64));
+        for offset in [900, 100, 500, 300] {
+            read_from(&mut l, 0, 1, offset << 20, 4096);
+        }
+        l.submit(0, false);
+        assert_eq!(
+            started_offsets(&mut l, 4),
+            [100 << 20, 300 << 20, 500 << 20, 900 << 20]
+        );
+    }
+
+    #[test]
+    fn disk_mode_sweeps_ahead_of_the_head_then_wraps() {
+        let mut l = lanes(STAGING);
+        l.disk_order = Some(true);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read_from(&mut l, 0, 1, 500, 100);
+        l.submit(0, false);
+        assert_eq!(started_offsets(&mut l, 1), [500]); // the head is at 600 now
+        for offset in [100, 700, 300, 650] {
+            read_from(&mut l, 0, 1, offset, 50);
+        }
+        l.submit(0, false);
+        // Ahead of 600 nearest first, then from the lowest offset behind it.
+        assert_eq!(started_offsets(&mut l, 4), [650, 700, 100, 300]);
+    }
+
+    #[test]
+    fn disk_mode_tracks_a_head_per_file() {
+        let mut l = lanes(STAGING);
+        l.disk_order = Some(true);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read_from(&mut l, 0, 1, 1000, 10);
+        read_from(&mut l, 0, 2, 50, 10);
+        l.submit(0, false);
+        assert_eq!(started_offsets(&mut l, 2), [50, 1000]);
+        // File 1's head is at 1010, file 2's at 60: each read is judged by its own file.
+        read_from(&mut l, 0, 2, 70, 10);
+        read_from(&mut l, 0, 1, 1010, 10);
+        l.submit(0, false);
+        assert_eq!(started_offsets(&mut l, 2), [1010, 70]);
+    }
+
+    #[test]
+    fn disk_mode_never_passes_the_oldest_read_for_long() {
+        let mut l = lanes(STAGING);
+        l.disk_order = Some(true);
+        l.lanes.insert(0, Lane::new(0, 4096));
+        read_from(&mut l, 0, 1, 0, 1); // the head goes past it at once
+        read_from(&mut l, 0, 1, u64::MAX / 4, 1); // far behind the sweep
+        for k in 0..200 {
+            read_from(&mut l, 0, 1, 10 + k, 1);
+        }
+        l.submit(0, false);
+        let order = started_offsets(&mut l, 202);
+        let late = order.iter().position(|&o| o == u64::MAX / 4).unwrap();
+        assert!(late <= ELEVATOR_PATIENCE as usize + 1, "started {late}th");
+    }
+
+    #[test]
+    fn disk_mode_keeps_statuses_after_every_earlier_read() {
+        let mut l = lanes(STAGING);
+        l.disk_order = Some(true);
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        add_ref_instance(array);
+        read_from(&mut l, 0, 1, 900, 10);
+        l.lanes
+            .get_mut(&0)
+            .unwrap()
+            .unsubmitted
+            .push(Command::Status(Status {
+                array,
+                index: 0,
+                enqueued: 0,
+            }));
+        read_from(&mut l, 0, 1, 100, 10);
+        // SAFETY: an array we created.
+        let entry = || unsafe { &(*array).state.entries[0] }.load(Ordering::Acquire);
+        // SAFETY: as above.
+        unsafe { &(*array).state.entries[0] }.store(E_PENDING, Ordering::Release);
+        l.submit(0, false);
+        // The later read (100) starts first; the status waits for the read at 900.
+        let first = l.start().unwrap();
+        assert_eq!(first.request.offset, 100);
+        l.finish(&first, Ok(()));
+        assert_eq!(entry(), E_PENDING);
+        let second = l.start().unwrap();
+        l.finish(&second, Ok(()));
+        assert_eq!(entry(), S_OK);
+    }
+
+    #[test]
+    fn without_disk_mode_reads_start_in_submission_order() {
+        let mut l = lanes(STAGING);
+        l.disk_order = Some(false);
+        l.lanes.insert(0, Lane::new(0, 64));
+        for offset in [900, 100, 500] {
+            read_from(&mut l, 0, 1, offset, 10);
+        }
+        l.submit(0, false);
+        assert_eq!(started_offsets(&mut l, 3), [900, 100, 500]);
+    }
+
+    #[test]
+    fn the_disk_gate_lets_in_at_most_its_limit() {
+        static GATE: DiskGate = DiskGate::new();
+        static INSIDE: AtomicU32 = AtomicU32::new(0);
+        static MOST: AtomicU32 = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        let _turn = GATE.enter(2);
+                        let now = INSIDE.fetch_add(1, Ordering::SeqCst) + 1;
+                        MOST.fetch_max(now, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        INSIDE.fetch_sub(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(MOST.load(Ordering::SeqCst), 2);
+        assert_eq!(*GATE.held.lock().unwrap(), 0);
     }
 
     #[test]
