@@ -399,16 +399,21 @@ fn big_pools_come_after_the_tuned_set_and_before_quality_and_overrides() {
     assert_eq!(thin, Some(OsString::from("12")));
     let under = value(&env, "VICTORY_UNDER_THREADS");
     assert_eq!(under, Some(OsString::from("8")));
-    assert_eq!(value(&env, "VICTORY_LAND_THREADS"), Some(OsString::from("6")));
-    let positions = |name: &str| -> Vec<usize> {
-        (0..env.len()).filter(|i| env[*i].0 == name).collect()
-    };
+    assert_eq!(
+        value(&env, "VICTORY_LAND_THREADS"),
+        Some(OsString::from("6"))
+    );
+    let positions =
+        |name: &str| -> Vec<usize> { (0..env.len()).filter(|i| env[*i].0 == name).collect() };
     let land = positions("VICTORY_LAND_THREADS");
     let quality = positions("VICTORY_CARD_WINDOWS_MB");
     assert_eq!(land.len(), 2);
     assert!(land[1] < *quality.last().unwrap());
     let launch_env = environment(&args).unwrap();
-    assert_eq!(value(&launch_env, "VICTORY_LAND_THREADS"), Some(OsString::from("5")));
+    assert_eq!(
+        value(&launch_env, "VICTORY_LAND_THREADS"),
+        Some(OsString::from("5"))
+    );
     // Small machines, `--no-tuned-settings` and other profiles keep what they had.
     let small = settings::base_with_cpus(&parse(&["--game-dir", "G"]), 8);
     assert_eq!(
@@ -417,10 +422,7 @@ fn big_pools_come_after_the_tuned_set_and_before_quality_and_overrides() {
     );
     let off = settings::base_with_cpus(&parse(&["--game-dir", "G", "--no-tuned-settings"]), 24);
     assert_eq!(names(&off), HEAD);
-    let amd = settings::base_with_cpus(
-        &parse(&["--game-dir", "G", "--profile", "linux-amd"]),
-        24,
-    );
+    let amd = settings::base_with_cpus(&parse(&["--game-dir", "G", "--profile", "linux-amd"]), 24);
     assert_eq!(value(&amd, "VICTORY_LAND_THREADS"), None);
 }
 
@@ -445,17 +447,34 @@ fn the_console_model_reaches_victory_run_only_when_not_the_default() {
 fn linux_nvidia_profile_shows_the_card_as_nvidia_and_sets_the_proton_values() {
     let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-nvidia"]));
     assert_eq!(env.len(), HEAD.len() + LINUX_NVIDIA.len());
-    assert!(LINUX_NVIDIA.iter().all(|(k, v)| value(&env, k) == Some(OsString::from(v))));
-    assert_eq!(value(&env, "DXVK_CONFIG"), Some(OsString::from("dxgi.hideNvidiaGpu = False")));
-    assert_eq!(value(&env, "VICTORY_THIN"), None, "not the Windows tuned set");
+    assert!(
+        LINUX_NVIDIA
+            .iter()
+            .all(|(k, v)| value(&env, k) == Some(OsString::from(v)))
+    );
+    assert_eq!(
+        value(&env, "DXVK_CONFIG"),
+        Some(OsString::from("dxgi.hideNvidiaGpu = False"))
+    );
+    assert_eq!(
+        value(&env, "VICTORY_THIN"),
+        None,
+        "not the Windows tuned set"
+    );
 }
 
 #[test]
 fn linux_nvidia_leaves_zero_copy_off_and_the_override_set_needs_no_late_wait() {
     for (key, _) in LINUX_NVIDIA_ZERO_COPY {
-        assert!(LINUX_NVIDIA.iter().all(|(k, _)| k != key), "{key} stays off in the profile until measured");
+        assert!(
+            LINUX_NVIDIA.iter().all(|(k, _)| k != key),
+            "{key} stays off in the profile until measured"
+        );
     }
-    assert!(LINUX_NVIDIA.contains(&("VICTORY_LATE_WAIT", "0")), "VICTORY_INPLACE=2 must not meet late wait");
+    assert!(
+        LINUX_NVIDIA.contains(&("VICTORY_LATE_WAIT", "0")),
+        "VICTORY_INPLACE=2 must not meet late wait"
+    );
     let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-nvidia"]));
     assert_eq!(value(&env, "VICTORY_INPLACE"), None);
     assert_eq!(value(&env, "VICTORY_INPLACE_VIEWS"), None);
@@ -467,8 +486,16 @@ fn linux_nvidia_carries_the_m1lk_ports_it_measured() {
     assert!(LINUX_NVIDIA.contains(&("VICTORY_SKIP_WC_BACK", "1")));
     assert!(LINUX_NVIDIA.contains(&("VICTORY_NO_WATCHDOG", "1")));
     let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-amd"]));
-    assert_eq!(value(&env, "VICTORY_SKIP_WC_BACK"), None, "other profiles keep VIctory's default");
-    assert_eq!(value(&env, "VICTORY_NO_WATCHDOG"), None, "other profiles keep VIctory's default");
+    assert_eq!(
+        value(&env, "VICTORY_SKIP_WC_BACK"),
+        None,
+        "other profiles keep VIctory's default"
+    );
+    assert_eq!(
+        value(&env, "VICTORY_NO_WATCHDOG"),
+        None,
+        "other profiles keep VIctory's default"
+    );
 }
 
 #[test]
@@ -495,17 +522,36 @@ fn linux_nvidia_carries_the_victory_tux_ports_it_measured() {
         "VICTORY_TABLE_NAMED_ONLY",
         "VICTORY_HEAP_ROUND",
     ] {
-        assert!(LINUX_NVIDIA.iter().all(|(k, _)| *k != key), "{key} stays unset");
+        assert!(
+            LINUX_NVIDIA.iter().all(|(k, _)| *k != key),
+            "{key} stays unset"
+        );
     }
     let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-amd"]));
-    assert_eq!(value(&env, "VICTORY_TEXBACK_ASYNC"), None, "other profiles keep VIctory's default");
-    assert_eq!(value(&env, "VICTORY_TEXTURE_MIP_DROP"), None, "other profiles keep VIctory's default");
+    assert_eq!(
+        value(&env, "VICTORY_TEXBACK_ASYNC"),
+        None,
+        "other profiles keep VIctory's default"
+    );
+    assert_eq!(
+        value(&env, "VICTORY_TEXTURE_MIP_DROP"),
+        None,
+        "other profiles keep VIctory's default"
+    );
 }
 
 #[test]
 fn linux_nvidia_keeps_ray_tracing_off_and_the_texture_check_on_the_cards_budget() {
-    for key in ["VICTORY_BVH_BUILDER", "VICTORY_RT_RESOLVE", "VICTORY_ACTIVATE_RAYS", "VICTORY_TEXTURE_BUDGET_MB"] {
-        assert!(LINUX_NVIDIA.iter().all(|(k, _)| *k != key), "{key} must stay unset");
+    for key in [
+        "VICTORY_BVH_BUILDER",
+        "VICTORY_RT_RESOLVE",
+        "VICTORY_ACTIVATE_RAYS",
+        "VICTORY_TEXTURE_BUDGET_MB",
+    ] {
+        assert!(
+            LINUX_NVIDIA.iter().all(|(k, _)| *k != key),
+            "{key} must stay unset"
+        );
     }
 }
 
@@ -530,19 +576,32 @@ fn output_is_fitted_only_when_nothing_asks_for_one() {
         fit_output(&mut env, Console::SeriesX, Some((1280, 720)), nothing),
         Some((1280, 720))
     );
-    let names: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.to_str().unwrap())).collect();
+    let names: Vec<_> = env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+        .collect();
     assert_eq!(names, [(OUTPUT, "1280x720"), (DISPLAY_MODE, "1280x720")]);
 
     let mut asked = vec![(OUTPUT.to_string(), std::ffi::OsString::from("1920x1080"))];
-    assert_eq!(fit_output(&mut asked, Console::SeriesX, Some((1280, 720)), nothing), None);
+    assert_eq!(
+        fit_output(&mut asked, Console::SeriesX, Some((1280, 720)), nothing),
+        None
+    );
     assert_eq!(asked.len(), 1);
 
     let mut inherited = Vec::new();
-    assert_eq!(fit_output(&mut inherited, Console::SeriesX, Some((1280, 720)), |n| n == DISPLAY_MODE), None);
+    assert_eq!(
+        fit_output(&mut inherited, Console::SeriesX, Some((1280, 720)), |n| n
+            == DISPLAY_MODE),
+        None
+    );
     assert!(inherited.is_empty());
 
     let mut unknown = Vec::new();
-    assert_eq!(fit_output(&mut unknown, Console::SeriesX, None, nothing), None);
+    assert_eq!(
+        fit_output(&mut unknown, Console::SeriesX, None, nothing),
+        None
+    );
     assert!(unknown.is_empty());
 }
 
@@ -553,9 +612,15 @@ fn series_s_asks_for_its_upscaler_output_whatever_the_monitor_is() {
     // The shipping FidelityFX upscaler only has 1920x1080 tables: the Series S
     // must ask for that size even on a smaller (or larger) monitor.
     assert_eq!(SERIES_S_OUTPUT, (1920, 1080));
-    assert_eq!(output_for(Console::SeriesS, Some((1366, 768))), Some((1920, 1080)));
+    assert_eq!(
+        output_for(Console::SeriesS, Some((1366, 768))),
+        Some((1920, 1080))
+    );
     assert_eq!(output_for(Console::SeriesS, None), Some((1920, 1080)));
-    assert_eq!(output_for(Console::SeriesX, Some((1366, 768))), Some((1280, 720)));
+    assert_eq!(
+        output_for(Console::SeriesX, Some((1366, 768))),
+        Some((1280, 720))
+    );
     assert_eq!(output_for(Console::SeriesX, None), None);
 
     let nothing = |_: &str| false;
@@ -564,10 +629,31 @@ fn series_s_asks_for_its_upscaler_output_whatever_the_monitor_is() {
         fit_output(&mut env, Console::SeriesS, Some((1366, 768)), nothing),
         Some((1920, 1080))
     );
-    let names: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.to_str().unwrap())).collect();
+    let names: Vec<_> = env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+        .collect();
     assert_eq!(names, [(OUTPUT, "1920x1080"), (DISPLAY_MODE, "1920x1080")]);
 
-    let mut asked = vec![(OUTPUT.to_string(), std::ffi::OsString::from("1280x720"))];
-    assert_eq!(fit_output(&mut asked, Console::SeriesS, Some((1366, 768)), nothing), None);
-    assert_eq!(asked.len(), 1, "an explicit output stays");
+    let mut asked = vec![
+        (OUTPUT.to_string(), std::ffi::OsString::from("1280x720")),
+        (
+            DISPLAY_MODE.to_string(),
+            std::ffi::OsString::from("3840x2160"),
+        ),
+    ];
+    assert_eq!(
+        fit_output(&mut asked, Console::SeriesS, Some((1366, 768)), |name| {
+            name == OUTPUT || name == DISPLAY_MODE
+        }),
+        Some((1920, 1080))
+    );
+    assert_eq!(
+        asked
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [(OUTPUT, "1920x1080"), (DISPLAY_MODE, "1920x1080")],
+        "Series S replaces bad CLI/profile values even when inherited values are set"
+    );
 }

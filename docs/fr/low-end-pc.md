@@ -40,15 +40,15 @@ paquet.
 
 ```powershell
 anyxboxx run --game-dir <votre paquet> --console series-s `
-  --override VICTORY_OUTPUT=1280x720 `
   --override VICTORY_DSTORAGE_HDD=1 `
   --override VICTORY_PORT_CONSTANTS=1
 ```
 
 - `--console series-s` : le chemin Series S du titre (cibles de rendu plus petites, 7 776 Mio de mémoire titre au
   lieu de 13,5 Gio).
-- `VICTORY_OUTPUT=1280x720` : le plus petit mode de sortie du titre ; son upscaler rend alors aux 2/3 (environ
-  853x480).
+- La sortie Series S est imposée à 1920x1080 pour correspondre aux tables FidelityFX incluses ; le titre rend en
+  interne à 1280x720, puis agrandit l'image. Une sortie 1280x720 ou 4K provoque une erreur de configuration et une
+  division par zéro dans l'upscaler. `anyxboxx run` remplace ces valeurs si un profil ou l'environnement en fournit.
 - `VICTORY_PORT_CONSTANTS=1` : le tas de constantes de 185 Mo du titre ouvert en place (plus d'envoi de 17 Mo par
   image, plus des ~6 000 remplissages de constantes par image côté processeur). Désactivé par défaut en amont :
   vérifier le journal et l'image.

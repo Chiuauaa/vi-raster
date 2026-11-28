@@ -13,7 +13,8 @@ use std::process::Command;
 use clap::{Args, ValueEnum};
 
 pub use settings::{
-    ALWAYS, LINUX_AMD, LINUX_NVIDIA, LINUX_NVIDIA_ZERO_COPY, QUALITY, TUNED, logical_cpus, pool_sizes,
+    ALWAYS, LINUX_AMD, LINUX_NVIDIA, LINUX_NVIDIA_ZERO_COPY, QUALITY, TUNED, logical_cpus,
+    pool_sizes,
 };
 pub use steps::{
     Env, GAME_EXE, PRECOMPILED_DLLS, SHADERS, Victory, environment, game_exe, status, warm_archives,
@@ -190,7 +191,15 @@ pub fn run(args: &RunArgs, repo: Option<&Path>) -> Result<i32, RunError> {
         std::env::var_os(name).is_some_and(|v| !v.is_empty())
     }) {
         let (sw, sh) = screen.unwrap_or_default();
-        eprintln!("anyxboxx: title output {w}x{h} (monitor {sw}x{sh}); --override VICTORY_OUTPUT=<mode> to change it");
+        if args.console == Console::SeriesS {
+            eprintln!(
+                "anyxboxx: Series S requires title output 1920x1080 for FidelityFX; overriding configured output (monitor {sw}x{sh})"
+            );
+        } else {
+            eprintln!(
+                "anyxboxx: title output {w}x{h} (monitor {sw}x{sh}); --override VICTORY_OUTPUT=<mode> to change it"
+            );
+        }
     }
     game_exe(&args.game_dir)?;
     if args.warm {
@@ -215,7 +224,10 @@ pub fn run(args: &RunArgs, repo: Option<&Path>) -> Result<i32, RunError> {
         println!("Preparing the recorded host pipelines before launch...");
         warm_or_fail(&mut victory.warm_command(&[], &env))?;
     }
-    status(&mut victory.game_command(&args.game_dir, &env, args.console), "victory")
+    status(
+        &mut victory.game_command(&args.game_dir, &env, args.console),
+        "victory",
+    )
 }
 
 fn warm_or_fail(command: &mut Command) -> Result<(), RunError> {

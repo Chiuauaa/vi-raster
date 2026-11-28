@@ -14,7 +14,13 @@ pub const OUTPUT: &str = "VICTORY_OUTPUT";
 pub const DISPLAY_MODE: &str = "VICTORY_DISPLAY_MODE";
 
 /// The sizes the title has a display mode for (`victory-loader`'s `resolution::MODES`), smallest first.
-pub const TITLE_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
+pub const TITLE_MODES: [(u32, u32); 5] = [
+    (1280, 720),
+    (1664, 936),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
 
 /// Series S renders at 2/3 (1280x720) and upscales with the title's
 /// FidelityFX upscaler, which the console asks for a maximum upscale size of
@@ -62,15 +68,34 @@ pub fn screen_size() -> Option<(u32, u32)> {
     None
 }
 
-/// Adds `VICTORY_OUTPUT` and `VICTORY_DISPLAY_MODE` for `console` and `screen`
-/// unless one of them is set already: in `env` (a profile, `--override`) or
-/// in `inherited` (the caller's environment). Returns the size set.
+/// Adds `VICTORY_OUTPUT` and `VICTORY_DISPLAY_MODE` for `console` and `screen`.
+/// Series S always gets its required 1920x1080 output; Series X keeps explicit
+/// values from `env` (a profile, `--override`) or the caller's environment.
+/// Returns the size set.
 pub fn fit_output(
     env: &mut Env,
     console: Console,
     screen: Option<(u32, u32)>,
     inherited: impl Fn(&str) -> bool,
 ) -> Option<(u32, u32)> {
+    // FidelityFX's shipping tables are fixed to 1920x1080 in the Series S path. A caller-supplied
+    // output is not safe here: the game logs a configuration mismatch and later divides by zero.
+    // Put both values in the child environment so they also override inherited variables.
+    if console == Console::SeriesS {
+        for name in [OUTPUT, DISPLAY_MODE] {
+            let value = OsString::from("1920x1080");
+            let mut found = false;
+            for (_key, existing) in env.iter_mut().filter(|(key, _)| key == name) {
+                *existing = value.clone();
+                found = true;
+            }
+            if !found {
+                env.push((name.to_string(), value));
+            }
+        }
+        return Some(SERIES_S_OUTPUT);
+    }
+
     let set = |name: &str| env.iter().any(|(k, _)| k == name) || inherited(name);
     if set(OUTPUT) || set(DISPLAY_MODE) {
         return None;
