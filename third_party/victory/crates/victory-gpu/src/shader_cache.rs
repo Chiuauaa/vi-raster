@@ -139,13 +139,6 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
-        // Only when set: a run without it keeps the translations cached
-        // before the switch existed (no retranslation for an unused switch).
-        if let Some(cull) = std::env::var_os("VICTORY_MESH_CULL") {
-            bytes.extend_from_slice(b"VICTORY_MESH_CULL=");
-            bytes.extend_from_slice(cull.as_encoded_bytes());
-            bytes.push(0);
-        }
         // The list affects output only with the explicit global opt-in.
         if std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")
             && let Some(list) = std::env::var_os("VICTORY_WAVE_WIDE_ONLY").filter(|v| !v.is_empty())
@@ -156,22 +149,15 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
-        // bytes. Only when on, so the translations cached without it keep
-        // their key.
-        if victory_shader::emit::constants_raw() {
-            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
-        }
-        // Mesh programs culled by their requested counts (the mesh form and
-        // the fallback's compute form): only when on, as above.
-        if victory_shader::emit::mesh_dyn_counts() {
-            bytes.extend_from_slice(b"VICTORY_MESH_DYN_COUNTS=1");
-        }
-        // Raw views at their 16-byte floor, the bias added by the shaders
-        // (with the format loads' fix of itzwayago/VIctory-Tux 2936f3c).
-        if victory_shader::emit::slot_bias_on() {
-            bytes.extend_from_slice(b"VICTORY_SLOT_BIAS=3");
-        }
+        // The switches that are keyed only when on, read as the translator
+        // sees them (not from the environment): whatever turns one on puts
+        // it in the key.
+        bytes.extend_from_slice(&switched(Switched {
+            constants_raw: victory_shader::emit::constants_raw(),
+            mesh_dyn_counts: victory_shader::emit::mesh_dyn_counts(),
+            slot_bias: victory_shader::emit::slot_bias_on(),
+            mesh_cull: victory_shader::emit::mesh_cull(),
+        }));
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -180,6 +166,39 @@ fn build() -> [u8; 32] {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
+}
+
+/// The translator's switches that are part of [`build`]'s key only when
+/// on, so the translations cached without them keep their key (a run that
+/// leaves a new switch off translates nothing again).
+#[derive(Clone, Copy, Default)]
+struct Switched {
+    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw bytes.
+    constants_raw: bool,
+    /// Mesh programs culled by their requested counts (`VICTORY_MESH_DYN_COUNTS`).
+    mesh_dyn_counts: bool,
+    /// Raw views at their 16-byte floor, the bias added by the shaders
+    /// (with the format loads' fix of itzwayago/VIctory-Tux 2936f3c).
+    slot_bias: bool,
+    /// The mesh fallback's compute form culls primitives (`VICTORY_MESH_CULL=1`).
+    /// (`VICTORY_MESH_FIT` sizes a buffer on the host: no translation changes.)
+    mesh_cull: bool,
+}
+
+/// [`Switched`]'s part of the key: nothing when all are off.
+fn switched(s: Switched) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (on, name) in [
+        (s.constants_raw, &b"VICTORY_PORT_CBV=1"[..]),
+        (s.mesh_dyn_counts, b"VICTORY_MESH_DYN_COUNTS=1"),
+        (s.slot_bias, b"VICTORY_SLOT_BIAS=3"),
+        (s.mesh_cull, b"VICTORY_MESH_CULL=1"),
+    ] {
+        if on {
+            bytes.extend_from_slice(name);
+        }
+    }
+    bytes
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -513,6 +532,34 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         },
         made_by,
     ))
+}
+
+#[cfg(test)]
+mod switched_tests {
+    use super::{Switched, switched};
+
+    /// All off: no bytes (the key of the translations cached before these
+    /// switches). Each one on: a key of its own, so a translation made
+    /// without it (mesh culling, say) is never served with it on.
+    #[test]
+    fn a_switch_turned_on_changes_the_key_and_off_adds_nothing() {
+        assert!(switched(Switched::default()).is_empty());
+        let ones = [
+            Switched { constants_raw: true, ..Default::default() },
+            Switched { mesh_dyn_counts: true, ..Default::default() },
+            Switched { slot_bias: true, ..Default::default() },
+            Switched { mesh_cull: true, ..Default::default() },
+        ];
+        let keys: Vec<Vec<u8>> = ones.iter().map(|s| switched(*s)).collect();
+        for (i, k) in keys.iter().enumerate() {
+            assert!(!k.is_empty(), "switch {i} adds nothing to the key");
+            for other in &keys[i + 1..] {
+                assert_ne!(k, other, "two switches share a key");
+            }
+        }
+        let all = Switched { constants_raw: true, mesh_dyn_counts: true, slot_bias: true, mesh_cull: true };
+        assert_eq!(switched(all), keys.concat());
+    }
 }
 
 #[cfg(test)]
