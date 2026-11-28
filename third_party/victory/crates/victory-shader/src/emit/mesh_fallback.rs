@@ -104,7 +104,7 @@ pub(crate) fn copy_index(row: u32, col: u8) -> u32 {
 }
 
 /// The register and first column a copy's index names ([`copy_index`]).
-fn copy_place(index: u32) -> (u32, u8) {
+pub(crate) fn copy_place(index: u32) -> (u32, u8) {
     (index / 4, (index % 4) as u8)
 }
 

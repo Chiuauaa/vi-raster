@@ -80,6 +80,9 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod bary_gs;
+#[cfg(all(test, windows))]
+mod bary_gs_tests;
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
@@ -120,9 +123,10 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use bary_gs::{bary_gs, reads_bary_stand_ins};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna, set_thread_max_wave};
+pub use lower::{host_emulates_barycentrics, host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use mesh_fallback::{
     MeshFallback, MeshLayout, SLOT_MESH_OUT, SLOT_MESH_TABLE, TABLE_DWORDS, emit_mesh_compute, fetch_table, mesh_fallback_vs,
     translate_mesh_compute,
@@ -515,6 +519,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     }
+}
+
+/// [`translate`] for a pixel shader drawn by an ordinary vertex/pixel
+/// pipeline on a host without barycentrics: vertices 1 and 2 of what it
+/// reads per vertex come as constant copies through the interface
+/// (`VICTORYVTXB`/`VICTORYVTXC`), which [`bary_gs`] writes, rather than
+/// fetched from the mesh fallback's buffer (there is none there). Other
+/// programs translate as with [`translate`].
+pub fn translate_with_vertex_copies(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_vertex_copies(|| translate(container))
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -3627,6 +3641,143 @@ mod barycentric_tests {
         assert_eq!(inputs.iter().filter(|e| e.kind == 28).count(), 1);
         assert_eq!(texcoord_mode(&shader), 1);
         validate(&shader);
+    }
+
+    /// A vertex shader that passes POSITION (as `SV_Position`, row 1) and
+    /// TEXCOORD0 (row 0, as the test pixel shaders read it) through.
+    #[cfg(windows)]
+    fn pass_through_vs() -> HostShader {
+        use super::bitcode::{Attr, Term};
+        use super::shader::Shader;
+        let mut s = Shader::new(false);
+        s.inputs = vec![element("POSITION", 0, 0), element("TEXCOORD", 0, 1)];
+        for e in &mut s.inputs {
+            e.usage = 15;
+        }
+        s.outputs = vec![element("TEXCOORD", 0, 0), element("SV_Position", 3, 1)];
+        for (i, e) in s.outputs.iter_mut().enumerate() {
+            e.usage = 15;
+            e.interp = if i == 1 { 4 } else { 2 };
+        }
+        for row in 0..2 {
+            for col in 0..4 {
+                let args = [s.m.i32(row), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+                let v = s.op(s.entry, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+                let args = [s.m.i32(1 - row), s.m.i32(0), s.m.i8(col), v];
+                s.op(s.entry, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        s.m.terminate(s.entry, Term::Ret);
+        HostShader {
+            stage: HwStage::Vs,
+            dxil: s.finish(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+        }
+    }
+
+    /// Without host barycentrics, an ordinary vertex/pixel pipeline whose
+    /// pixel shader reads vertices 1 and 2 and computed weights (P0 +
+    /// 0.5 i P10 + j P20) draws through the barycentric stage
+    /// ([`bary_gs`], pixel shader with vertex copies) as the same pixel
+    /// shader with native `SV_Barycentrics`/`GetAttributeAtVertex` draws on
+    /// WARP: as a triangle list and as a strip (whose second triangle the
+    /// host hands over in its own vertex order), with perspective and with
+    /// linear (noperspective) weights, on vertices of different w. A
+    /// rotation of the vertex order or a wrong weight shows as a texel
+    /// that differs.
+    #[test]
+    #[cfg(windows)]
+    fn barycentric_stage_draws_as_native_barycentrics() {
+        use super::host::{Draw, Host};
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let [e0, e1] = exp_mrt0(2);
+        let words = [
+            0x1006_00F0, // v_mul_f32 v3, 0.5, v0
+            0xC808_0003, // v_interp_p1_f32 v2, v3, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            e0,
+            e1,
+            0xBF81_0000,
+        ];
+        let vs = pass_through_vs();
+        validate(&vs);
+        // Corners of the target at w 1, 2, 3 and 1.5 (clip space), the
+        // attribute a different value at each.
+        let corner = |x: f32, y: f32, w: f32, a: f32| [x * w, y * w, 0.5 * w, w, a, 0.0, 0.0, 0.0];
+        let (a, b, c, d) = (
+            corner(-1.0, 1.0, 1.0, 2.0),
+            corner(-1.0, -1.0, 2.0, 6.0),
+            corner(1.0, 1.0, 3.0, 10.0),
+            corner(1.0, -1.0, 1.5, 20.0),
+        );
+        let strip = [a, b, c, d].concat();
+        let list = [a, b, c, d, c, b].concat();
+        let reference = Host::new(true).ok().filter(|h| {
+            let mut o = windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            // SAFETY: a correctly sized output for the feature query.
+            unsafe {
+                h.device.CheckFeatureSupport(
+                    windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS3,
+                    (&raw mut o).cast(),
+                    size_of_val(&o) as u32,
+                )
+            }
+            .is_ok()
+                && o.BarycentricsSupported.as_bool()
+        });
+        let Some(reference) = reference else {
+            eprintln!("no WARP with barycentrics; skipped");
+            return;
+        };
+        let draw = |host: &Host, ps: &HostShader, gs: Option<&[u8]>, vertices: &[f32], strip: bool| {
+            let root = host.root_signature(&vs, ps).expect("root signature");
+            let pso = host.pipeline_with_gs(&root, &vs.dxil, gs, &ps.dxil).expect("pipeline");
+            let d = Draw {
+                roots: Vec::new(),
+                textures: &[],
+                samplers: &[],
+                vertices,
+                stride: 32,
+                size: (16, 16),
+                mesh_groups: 0,
+            };
+            host.draw_vertices(&root, &pso, &d, strip).expect("draw")
+        };
+        for (mode, addr) in [("perspective", PERSP_CENTER), ("noperspective", LINEAR_CENTER)] {
+            let native = pixel(&words, addr).unwrap();
+            let copied = with_copies(|| pixel(&words, addr)).unwrap();
+            validate(&copied);
+            assert!(reads_bary_stand_ins(&copied.dxil), "{mode}: no stand-ins read");
+            assert!(!reads_bary_stand_ins(&native.dxil));
+            let gs = bary_gs(&vs.dxil, &copied.dxil).unwrap();
+            if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+                v.validate(&mut gs.clone()).unwrap();
+            }
+            for (topology, vertices, is_strip) in [("list", &list[..], false), ("strip", &strip[..], true)] {
+                let want = draw(&reference, &native, None, vertices, is_strip);
+                let (lo, hi) = want.iter().fold((f32::MAX, f32::MIN), |(l, h), t| (l.min(t[0]), h.max(t[0])));
+                assert!(hi - lo > 4.0, "{mode} {topology}: the attribute only from {lo} to {hi}");
+                for (label, warp) in [("warp", true), ("hardware", false)] {
+                    let Ok(host) = Host::new(warp) else { continue };
+                    let got = draw(&host, &copied, Some(&gs[..]), vertices, is_strip);
+                    for (n, (g, w)) in got.iter().zip(&want).enumerate() {
+                        assert!(
+                            (g[0] - w[0]).abs() <= 1e-4 * w[0].abs().max(1.0),
+                            "{mode} {topology} on {label}: texel {n} is {}, native {}",
+                            g[0],
+                            w[0]
+                        );
+                    }
+                    eprintln!("{mode} {topology} on {label}: stage = native barycentrics ({lo}..{hi})");
+                }
+            }
+        }
     }
 
     /// Weights from constants alone: the vertices, no `SV_Barycentrics`.

@@ -206,6 +206,24 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     }
 }
 
+/// [`host_shader`] for a pixel shader of an ordinary vertex/pixel pipeline
+/// on a host without barycentrics: vertices 1 and 2 copied through the
+/// interface (`victory_shader::emit::translate_with_vertex_copies`), for
+/// the barycentric geometry stage. Cached under a key of its own: the same
+/// container translates differently.
+pub(crate) fn host_shader_with_copies(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| victory_shader::emit::translate_with_vertex_copies(c).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => {
+            let mut key = blake3::Hasher::new();
+            key.update(&build());
+            key.update(b"vertex copies");
+            cached(cache, key.finalize().as_bytes(), container, translate, refresh_in_runs())
+        }
+        None => translate(container),
+    }
+}
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. A translation made here is also kept for the
 /// caller (`made`), so a failed cache write still hands it over, and

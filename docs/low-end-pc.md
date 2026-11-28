@@ -414,6 +414,29 @@ made 12 times in 12 with `victory warm --these`. `VICTORY_BARY_FETCH=0`: copies 
 `VICTORY_FALLBACK_DENY=<hashes>` (refuse those fallback pipelines before the driver sees them),
 `VICTORY_FALLBACK_SERIAL=1` (one at a time), `VICTORY_BARY_ROWS=after`.
 
+## Barycentric geometry stage for ordinary vertex/pixel pipelines (2026-11-28: hair drawn again in game)
+
+The 2026-11-28 03:14 UTC run still refused (`E_INVALIDARG`) 38 ordinary vertex/pixel pipelines of one
+vertex shader, `0260409b066ffdbe` (hair, read from the trace: `VICTORY_PIPELINE_TRACE=1` signatures), with
+their pixel shaders. Their pixel shaders read other vertices, so on Pascal they were translated with the
+stand-ins (`VICTORYBARY`, `SV_PrimitiveID` for the fetch); no vertex shader writes those, and there is no
+fallback buffer to fetch from in such a pipeline.
+
+Now (`VICTORY_BARY_GS`, on unless `0`), on a host without barycentrics, such a pipeline gets:
+
+- the pixel shader translated a second way, with vertices 1 and 2 copied through the interface
+  (`translate_with_vertex_copies`; its own shader-cache key), only for this path; the mesh fallback keeps
+  the fetch;
+- a geometry shader generated per vertex/pixel pair (`victory_shader::emit::bary_gs`): the vertex shader's
+  outputs as they are, the weights one-hot per corner (two floats, interpolated in the pixel shader's own
+  mode, perspective or not), and constant copies of only the registers that pixel shader reads at vertex 1
+  or 2, plus the primitive id if it wants one. Triangles only (other topologies refused as before).
+
+Tests written: plan and container checks (`bary_gs_tests`), and a picture test against WARP's native
+barycentrics for a triangle list and a strip, perspective and noperspective, on vertices of different w
+(`barycentric_stage_draws_as_native_barycentrics`). All pass on the GTX 1070 (vkd3d-proton master under Wine)
+and WARP, 2026-11-28. In game (01:04 run): the hair draws, 41 "graphics + barycentrics" pipelines made, none refused.
+
 ## Stability: `VICTORY_SHADER_LOOP_LIMIT` is ignored by release builds (found 2026-11-27, not fixed)
 
 The `linux-nvidia` and `linux-amd` profiles (and `docs/running-gta6.md`) set `VICTORY_SHADER_LOOP_LIMIT=256`, but

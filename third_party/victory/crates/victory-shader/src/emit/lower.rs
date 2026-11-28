@@ -1783,12 +1783,41 @@ pub fn bary_max_rows() -> usize {
 /// interface instead, as before). Part of the translation: the shader
 /// cache keys on it.
 pub fn bary_fetch() -> bool {
+    if VERTEX_COPIES.get() {
+        return false;
+    }
     #[cfg(test)]
     if let Some(on) = TEST_FETCH.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_BARY_FETCH").map_or(true, |v| v.trim() != "0"))
+}
+
+thread_local! {
+    /// Whether this thread translates with vertices 1 and 2 copied through
+    /// the interface whatever [`bary_fetch`] says ([`with_vertex_copies`]).
+    static VERTEX_COPIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `translate` with a pixel shader's vertices 1 and 2 read from
+/// constant copies through the interface (`VICTORYVTXB`/`VICTORYVTXC`)
+/// rather than fetched from the mesh fallback's buffer: the form of a pixel
+/// shader for an ordinary vertex/pixel pipeline on a host without
+/// barycentrics, where there is no such buffer and a geometry stage of
+/// ours writes the copies ([`super::bary_gs`]).
+pub(super) fn with_vertex_copies<R>(translate: impl FnOnce() -> R) -> R {
+    let before = VERTEX_COPIES.replace(true);
+    let result = translate();
+    VERTEX_COPIES.set(before);
+    result
+}
+
+/// Whether the translator emulates barycentrics for this host
+/// ([`set_host_barycentrics`]): pixel shaders that read them get stand-in
+/// inputs, which only the mesh fallback or a geometry stage of ours write.
+pub fn host_emulates_barycentrics() -> bool {
+    emulated_barycentrics()
 }
 
 /// Whether vertex copies share registers (`VICTORY_BARY_PACK`, on unless

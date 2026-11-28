@@ -855,7 +855,19 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Draw,
     ) -> Result<Vec<[f32; 4]>, String> {
-        self.draw_with(root, pso, d, None)
+        self.draw_with(root, pso, d, None, None)
+    }
+
+    /// Draws every vertex of `d` (stride bytes each) as a triangle list or,
+    /// with `strip`, a triangle strip, and returns the texels.
+    pub fn draw_vertices(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        strip: bool,
+    ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_with(root, pso, d, None, Some(strip))
     }
 
     /// A mesh draw through the fallback: the compute pipeline of `f` over
@@ -868,7 +880,7 @@ impl Host {
         d: &Draw,
         f: &Fallback,
     ) -> Result<Vec<[f32; 4]>, String> {
-        self.draw_with(root, pso, d, Some(f))
+        self.draw_with(root, pso, d, Some(f), None)
     }
 
     fn draw_with(
@@ -877,6 +889,8 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Draw,
         fallback: Option<&Fallback>,
+        // Every vertex of `d`, as a strip (true) or a list; none: three.
+        all: Option<bool>,
     ) -> Result<Vec<[f32; 4]>, String> {
         let dev = &self.device;
         let (w, h) = d.size;
@@ -1198,7 +1212,11 @@ impl Host {
                 bottom: h as i32,
                 ..Default::default()
             }]);
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.IASetPrimitiveTopology(if all == Some(true) {
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+            } else {
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+            });
             if let Some(vb) = &vb {
                 list.IASetVertexBuffers(
                     0,
@@ -1216,6 +1234,8 @@ impl Host {
             } else if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
+            } else if all.is_some() {
+                list.DrawInstanced((d.vertices.len() * 4) as u32 / d.stride, 1, 0, 0);
             } else {
                 list.DrawInstanced(3, 1, 0, 0);
             }

@@ -73,6 +73,10 @@ pub(crate) struct Shader {
     /// ([`host::mesh_fallback`]), made on first use.
     #[cfg(windows)]
     mesh_fallback: OnceLock<Option<victory_shader::emit::MeshFallback>>,
+    /// A pixel shader's form with vertex copies ([`Shader::with_vertex_copies`]),
+    /// made on first use.
+    #[cfg(windows)]
+    copies: OnceLock<Option<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -129,6 +133,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 mesh_fallback: OnceLock::new(),
+                #[cfg(windows)]
+                copies: OnceLock::new(),
             })
         })
         .clone()
@@ -233,7 +239,56 @@ impl Shader {
 }
 
 #[cfg(windows)]
+impl Shader {
+    /// This pixel shader translated with vertices 1 and 2 copied through
+    /// the interface (`shader_cache::host_shader_with_copies`), as a shader
+    /// of its own (same container and hash) whose translation that is: the
+    /// pixel stage of an ordinary vertex/pixel pipeline drawn through the
+    /// barycentric geometry stage on a host without barycentrics
+    /// (`host::HostPipeline::new`). `None` (logged once) if it does not
+    /// translate so.
+    pub(crate) fn with_vertex_copies(&self) -> Option<Arc<Shader>> {
+        self.copies
+            .get_or_init(|| {
+                let _span = crate::timeline::span("pipeline: translate a shader with vertex copies");
+                let done = translate_by(&self.container, crate::shader_cache::host_shader_with_copies);
+                match done {
+                    Ok(t) => {
+                        tracing::info!(hash = %self.hash, "pixel shader translated with vertex copies (barycentric stage)");
+                        let translated = OnceLock::new();
+                        let _ = translated.set(Some(t));
+                        Some(Arc::new(Shader {
+                            stage: self.stage,
+                            hash: self.hash.clone(),
+                            container: self.container.clone(),
+                            ambient: self.ambient,
+                            probe: self.probe,
+                            translated,
+                            mesh_fallback: OnceLock::new(),
+                            copies: OnceLock::new(),
+                        }))
+                    }
+                    Err(e) => {
+                        tracing::warn!(hash = %self.hash, error = %e, "pixel shader does not translate with vertex copies");
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+}
+
+#[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
+    translate_by(container, crate::shader_cache::host_shader)
+}
+
+/// [`translate`] with the host form made by `host_shader`.
+#[cfg(windows)]
+fn translate_by(
+    container: &[u8],
+    host_shader: impl Fn(&[u8]) -> Result<victory_shader::emit::HostShader, String>,
+) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -242,7 +297,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),

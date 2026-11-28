@@ -406,6 +406,51 @@ pub(crate) struct HostPipeline {
     pub(crate) fallback: Option<Box<super::mesh_fallback::Fallback>>,
 }
 
+/// Whether ordinary vertex/pixel pipelines whose pixel shader reads
+/// barycentrics get the barycentric geometry stage on a host without them
+/// (`VICTORY_BARY_GS`, on unless `0`: such pipelines are refused, as before).
+fn bary_gs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BARY_GS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// For a vertex/pixel pipeline (`stages`: vertex, pixel) on a host without
+/// barycentrics whose pixel shader reads the stand-ins: the pixel shader
+/// with vertex copies (`Shader::with_vertex_copies`) and the geometry stage
+/// between the two (`victory_shader::emit::bary_gs`). None (logged once per
+/// reason) when the pipeline does not need it or it cannot be made; the
+/// pipeline is then made as before (and refused by the host if it needed it).
+fn bary_copies(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+    g: &GraphicsState,
+) -> Option<(Arc<Shader>, Vec<u8>)> {
+    if !victory_shader::emit::host_emulates_barycentrics() || !bary_gs_on() {
+        return None;
+    }
+    let [(vs, _), (ps, _)] = stages else { return None };
+    if !victory_shader::emit::reads_bary_stand_ins(&ps.translated()?.host.dxil) {
+        return None;
+    }
+    let shaders = [Arc::clone(vs), Arc::clone(ps)];
+    // A geometry stage takes triangles; rectangles have their own.
+    if g.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
+        refuse("a pixel shader reading barycentrics on a host without them, not drawing triangles", &shaders);
+        return None;
+    }
+    let copied = ps.with_vertex_copies()?;
+    let vs_dxil = &vs.translated()?.host.dxil;
+    match victory_shader::emit::bary_gs(vs_dxil, &copied.translated()?.host.dxil) {
+        Ok(gs) => {
+            tracing::info!(?shaders, "barycentric geometry stage");
+            Some((copied, gs))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, ?shaders, "no barycentric geometry stage");
+            None
+        }
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -471,6 +516,19 @@ impl HostPipeline {
             }
         }
         let host = host()?;
+
+        // A pixel shader reading barycentric stand-ins (a host without
+        // barycentrics) in an ordinary vertex/pixel pipeline: nothing there
+        // writes them, so its form with vertex copies is drawn behind a
+        // geometry stage of ours that does (`bary_gs`).
+        let copies = match g {
+            Some(g) if mesh.is_none() && compute.is_none() => bary_copies(&stages, g),
+            _ => None,
+        };
+        let mut stages = stages;
+        if let Some((ps, _)) = &copies {
+            stages[1].0 = ps;
+        }
 
         let Some(Bindings { params, ranges: _ranges, samplers, stages: bound }) = bindings(&host.device, &stages)
         else {
@@ -603,12 +661,13 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        let bary_gs = copies.as_ref().map(|(_, gs)| gs);
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: rect_gs.as_ref().or(bary_gs).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -637,9 +696,10 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
+        let gs_label = if bary_gs.is_some() { "graphics barycentrics" } else { "graphics rectangles" };
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::library::name(
-                "graphics rectangles",
+                gs_label,
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
@@ -652,7 +712,11 @@ impl HostPipeline {
             ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
-            let what = if desc.GS.BytecodeLength > 0 { "graphics + rectangles" } else { "graphics" };
+            let what = match (desc.GS.BytecodeLength > 0, bary_gs.is_some()) {
+                (false, _) => "graphics",
+                (true, false) => "graphics + rectangles",
+                (true, true) => "graphics + barycentrics",
+            };
             super::trace_making(what, &shaders);
             let made = if depth_bounds {
                 graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name)
@@ -668,7 +732,7 @@ impl HostPipeline {
             super::trace_made(what, &shaders, &made);
             made
         };
-        let mut library_key = name(rect_gs.as_ref());
+        let mut library_key = name(rect_gs.as_ref().or(bary_gs));
         let mut made = make(&desc, &library_key);
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.

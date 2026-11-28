@@ -363,10 +363,33 @@ copies de tampons du titre) avec combien ont été faites et lâchées dans la s
 mémoire de la carte et du processus (fuite ou pic) et les formes de cibles qui tiennent le plus d'octets ; et chaque
 cible à sa création (taille, format, octets, combien de cette forme vivantes et faites).
 
-Prochain essai : `--override VICTORY_MEMWATCH=1 --override VICTORY_OUTPUT=1280x720 --override
+Prochain essai : `--override VICTORY_MEMWATCH=1 --override VICTORY_OUTPUT=1920x1080 --override
 VICTORY_CARD_BUFFERS_MB=512 --override VICTORY_TEXTURE_ROOM_PERCENT=60`. Tout budget doit garder de la place pour
 les ~2 850 exécutions indirectes encore abandonnées par image : elles prendront de la mémoire de carte quand elles
 dessineront.
+
+## Étage géométrique barycentrique pour les pipelines sommet/pixel ordinaires (2026-11-28 : les cheveux sont de nouveau dessinés en jeu)
+
+L'essai du 2026-11-28 à 03:14 UTC refusait encore (`E_INVALIDARG`) 38 pipelines sommet/pixel ordinaires d'un
+même vertex shader, `0260409b066ffdbe` (cheveux, lu dans la trace : signatures de `VICTORY_PIPELINE_TRACE=1`),
+avec leurs pixel shaders. Ceux-ci lisent d'autres sommets : sur Pascal ils étaient traduits avec les
+remplaçants (`VICTORYBARY`, `SV_PrimitiveID` pour la lecture) ; aucun vertex shader ne les écrit, et un tel
+pipeline n'a pas de tampon du repli à lire.
+
+Désormais (`VICTORY_BARY_GS`, actif sauf `0`), sur un hôte sans barycentriques, un tel pipeline reçoit :
+
+- le pixel shader traduit d'une seconde façon, sommets 1 et 2 copiés par l'interface
+  (`translate_with_vertex_copies` ; sa propre clé de cache), sur ce seul chemin ; le repli mesh garde la lecture ;
+- un geometry shader généré par paire sommet/pixel (`victory_shader::emit::bary_gs`) : les sorties du vertex
+  shader telles quelles, les poids à un par coin (deux flottants, interpolés dans le mode du pixel shader,
+  perspective ou non), et des copies constantes des seuls registres que ce pixel shader lit aux sommets 1 ou 2,
+  plus l'identifiant de primitive s'il en veut un. Triangles seulement (autres topologies refusées comme avant).
+
+Tests écrits : vérifications du plan et du conteneur (`bary_gs_tests`), et un test d'image contre les
+barycentriques natives de WARP pour une liste et un strip, perspective et noperspective, sur des sommets de w
+différents (`barycentric_stage_draws_as_native_barycentrics`). Tous passent sur la GTX 1070 (vkd3d-proton master sous Wine)
+et WARP, le 2026-11-28. En jeu (essai de 01:04) : les cheveux sont dessinés, 41 pipelines « graphics + barycentrics »
+faits, aucun refusé.
 
 ## À mesurer d'abord (build diagnostics)
 
