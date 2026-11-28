@@ -17,3 +17,6 @@ __pycache__/
 /target/
 # Build folder of the former rust/ workspace (merged into crates/), left on disk by older builds
 /rust/target/
+
+# vkd3d-proton pipeline cache, written next to the test executables run under Wine
+vkd3d-proton.cache
