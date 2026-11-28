@@ -164,6 +164,13 @@ impl MeshLayout {
         4 * self.max_primitives * (1 + self.primitive_dwords())
     }
 
+    /// The first dword of the vertex's position (`SV_Position`, four 32-bit
+    /// floats) within its outputs; `None` without one.
+    pub(crate) fn position_dword(&self) -> Option<u32> {
+        let id = self.vertex.iter().position(|e| e.kind == 3 && e.cols == 4 && e.comp == 9 && !e.half)?;
+        Some(Self::element_dword(&self.vertex, id))
+    }
+
     /// The first dword of element `id` within its vertex or primitive.
     pub(crate) fn element_dword(elements: &[SigElement], id: usize) -> u32 {
         elements[..id].iter().map(|e| u32::from(e.cols)).sum()
@@ -471,6 +478,17 @@ fn build_vs(layout: &MeshLayout, wanted: &[SigElement]) -> Result<Vec<u8>, Shade
     let p_base = k(&mut s, layout.primitive_base());
     let p_at = s.m.bin(b, Bin::Add, p_at, p_base);
     let p_at = s.m.bin(b, Bin::Add, base, p_at);
+    // A culled primitive's corners read the record's first bytes for every
+    // output (one cache line for the whole group) instead of a vertex and
+    // a primitive each: what they read is not used, the corners go past
+    // the far plane below. Most slots of a group the title fills partly
+    // are culled ones.
+    // With `VICTORY_MESH_CULL=1` only (off until measured).
+    let (v_at, p_at) = if super::mesh_cull() {
+        (s.m.select(b, culled, base, v_at), s.m.select(b, culled, base, p_at))
+    } else {
+        (v_at, p_at)
+    };
 
     for (id, (e, source)) in outputs.iter().enumerate() {
         let values = match *source {

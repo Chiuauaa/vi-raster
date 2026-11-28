@@ -3804,7 +3804,8 @@ impl State {
         let Some(f) = p.fallback.as_deref() else {
             return false;
         };
-        let cap = f.cap();
+        // (The group counts are not known here: room for the most seen.)
+        let cap = crate::host::mesh_fit(f.cap());
         let spec = mesh_plan::Spec {
             stride,
             records,
@@ -3815,7 +3816,6 @@ impl State {
             once!(stride, records, "an indirect mesh execution the fallback cannot plan: dropped");
             return false;
         };
-        // (The group counts are not known here: room for the most it runs.)
         let (Some(out), Some(plan)) = (list.mesh_out(f.bytes(cap)), list.mesh_plan(bytes)) else {
             once!("no mesh fallback buffers: the draw is dropped");
             return false;

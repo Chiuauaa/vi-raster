@@ -139,6 +139,13 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // Only when set: a run without it keeps the translations cached
+        // before the switch existed (no retranslation for an unused switch).
+        if let Some(cull) = std::env::var_os("VICTORY_MESH_CULL") {
+            bytes.extend_from_slice(b"VICTORY_MESH_CULL=");
+            bytes.extend_from_slice(cull.as_encoded_bytes());
+            bytes.push(0);
+        }
         // The list affects output only with the explicit global opt-in.
         if std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")
             && let Some(list) = std::env::var_os("VICTORY_WAVE_WIDE_ONLY").filter(|v| !v.is_empty())

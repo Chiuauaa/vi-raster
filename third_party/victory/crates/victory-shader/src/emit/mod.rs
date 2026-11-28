@@ -196,6 +196,27 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// Whether the mesh fallback's compute shader culls primitives wholly
+/// outside a side plane of the view volume before the draw
+/// (`VICTORY_MESH_CULL=1`; off by default until its cost is measured on the
+/// card; never with `VICTORY_GROUP_SYNC=0`, as it waits for the group).
+/// See `lower.rs` `emit_mesh_tail`. Part of the translation: the shader
+/// cache keys on it.
+pub fn mesh_cull() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_CULL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_CULL").is_ok_and(|v| v.trim() == "1") && group_sync() != 0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`mesh_cull`] for the translations of this test thread.
+    pub(crate) static TEST_MESH_CULL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
@@ -2229,6 +2250,17 @@ mod tests {
 
     /// The container and program of [`triangle_mesh_to`].
     pub(super) fn triangle_mesh_program(prim: u32, reach: f32) -> (Vec<u8>, NativeProgram) {
+        triangle_mesh_program_from(prim, reach, X_FROM_LEFT_EDGE)
+    }
+
+    /// Inline constant -1.0: the triangle's first corner on the view's left edge.
+    pub(super) const X_FROM_LEFT_EDGE: u32 = 0xF3;
+    /// Inline constant 2.0: every corner right of the view (x > w = 1).
+    pub(super) const X_FROM_RIGHT_OF_VIEW: u32 = 0xF4;
+
+    /// [`triangle_mesh_program`] with its corners' x starting at the inline
+    /// constant `x_from` (0xF0-0xF7: 0.5, -0.5, 1.0, -1.0, 2.0, ...).
+    pub(super) fn triangle_mesh_program_from(prim: u32, reach: f32, x_from: u32) -> (Vec<u8>, NativeProgram) {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let words = [
@@ -2240,7 +2272,7 @@ mod tests {
             0x7E06_0D03, // v_cvt_f32_u32 v3, v3
             0x1008_04FF, // v_mul_f32 v4, reach, v2
             x,
-            0x0608_08F3, // v_add_f32 v4, -1.0, v4
+            0x0608_0800 | x_from, // v_add_f32 v4, x_from, v4
             0x100A_06FF, // v_mul_f32 v5, reach / 2, v3
             y,
             0x060A_0AF3, // v_add_f32 v5, -1.0, v5

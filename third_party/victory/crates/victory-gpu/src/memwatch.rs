@@ -32,15 +32,19 @@ pub(crate) enum Kind {
     ListCard = 3,
     /// Mesh fallback buffers no list holds, kept for the next list.
     ListSpare = 4,
+    /// Of [`Kind::ListCard`], the mesh fallback's output and argument
+    /// buffers, held or spare (counted in both).
+    MeshCard = 5,
 }
 
-const KINDS: usize = 5;
+const KINDS: usize = 6;
 const NAMES: [&str; KINDS] = [
     "textures filled by the title",
     "targets",
     "host copies of title buffers",
     "card scratch held by lists",
     "spare mesh fallback buffers",
+    "mesh fallback buffers (of the card scratch)",
 ];
 
 /// Per kind: alive, bytes alive, made since the start, let go since the start.

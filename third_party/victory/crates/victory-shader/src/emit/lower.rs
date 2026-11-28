@@ -577,6 +577,12 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Mesh fallback with culling ([`super::mesh_cull`]): the block every lane
+    /// leaves the program through, where the group meets and culls.
+    mesh_tail: Option<usize>,
+    /// Whether every lane reaches the program's end (no lane left at the
+    /// start for a dispatch's count), so the tail may hold a group barrier.
+    all_reach_end: bool,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2517,6 +2523,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            mesh_tail: None,
+            all_reach_end: true,
         }
     }
 
@@ -3110,6 +3118,7 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        self.all_reach_end = !counted;
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
@@ -3236,6 +3245,7 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        self.emit_mesh_tail();
         if let Some((_, _, layout)) = self.mesh_out.take() {
             // The mesh fallback's compute shader: no mesh stage, no
             // signatures.
@@ -14380,7 +14390,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                Term::Ret
+                self.end_term()
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -14447,9 +14457,118 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        let term = self.end_term();
+        self.s.m.terminate(a, term);
         self.abort = Some(a);
         a
+    }
+
+    /// How a lane leaves the program: a return, or with mesh fallback
+    /// culling ([`super::mesh_cull`]) a branch to the tail block where the group
+    /// meets first ([`Lower::emit_mesh_tail`]).
+    fn end_term(&mut self) -> Term {
+        let wanted = super::mesh_cull()
+            && self.all_reach_end
+            && self.mesh_out.as_ref().is_some_and(|(_, _, l)| l.max_primitives > 0 && l.position_dword().is_some());
+        if !wanted {
+            return Term::Ret;
+        }
+        let tail = match self.mesh_tail {
+            Some(t) => t,
+            None => {
+                let t = self.s.m.new_block();
+                self.mesh_tail = Some(t);
+                t
+            }
+        };
+        Term::Br(tail)
+    }
+
+    /// The mesh fallback's culling ([`super::mesh_cull`]), in the block every lane
+    /// leaves through: once the group's lanes all wrote their outputs (a
+    /// group barrier with the buffer's writes fenced), lane `p` below the
+    /// primitive slots reads primitive `p`'s corners' positions and, when
+    /// all three lie outside the same side plane of the view volume
+    /// (x > w, x < -w, y > w or y < -w, clip space), writes the primitive's
+    /// dword 0: culled, as a primitive the title culls. Such a triangle
+    /// covers no pixel wherever it is rasterised, so nothing drawn changes;
+    /// the vertex shader then reads nothing of it (`mesh_fallback_vs`). A
+    /// comparison with a NaN is false: such a primitive is kept. The near
+    /// and far planes are not used (depth clipping may be off).
+    fn emit_mesh_tail(&mut self) {
+        let Some(tail) = self.mesh_tail else {
+            return;
+        };
+        let (h, base, layout) = self.mesh_out.clone().expect("mesh fallback");
+        let pos = layout.position_dword().expect("a position");
+        let flat = self.mesh_thread();
+        let void = self.s.t.void;
+        // SyncThreadGroup | UAVFenceGlobal (DeviceMemoryBarrierWithGroupSync).
+        let mode = self.s.m.i32(1 | 2);
+        self.s.op(tail, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+        let slots = self.s.m.i32(layout.max_primitives);
+        let mine = self.s.m.cmp(tail, pred::IULT, flat, slots);
+        self.s.m.terminate(tail, Term::CondBr(mine, body, done));
+
+        let b = body;
+        let four = self.s.m.i32(4);
+        let at = self.s.m.bin(b, Bin::Mul, flat, four);
+        let at = self.s.m.bin(b, Bin::Add, base, at);
+        let packed = self.raw_load_in(b, h, at);
+        let (mask, bits) = (self.s.m.i32(0x1FF), super::mesh_fallback::CORNER_BITS);
+        let v_bytes = self.s.m.i32(4 * layout.vertex_dwords());
+        let v_off = self.s.m.i32(layout.vertex_base() + 4 * pos);
+        let f32t = self.s.t.f32;
+        let mut corners = Vec::new();
+        for k in 0..3u32 {
+            let shift = self.s.m.i32(k * bits);
+            let v = self.s.m.bin(b, Bin::LShr, packed, shift);
+            let v = self.s.m.bin(b, Bin::And, v, mask);
+            let a = self.s.m.bin(b, Bin::Mul, v, v_bytes);
+            let a = self.s.m.bin(b, Bin::Add, a, v_off);
+            let a = self.s.m.bin(b, Bin::Add, base, a);
+            let xyzw: Vec<V> = (0..4u32)
+                .map(|c| {
+                    let off = self.s.m.i32(4 * c);
+                    let ac = self.s.m.bin(b, Bin::Add, a, off);
+                    let x = self.raw_load_in(b, h, ac);
+                    self.s.m.cast(b, Cast::Bitcast, x, f32t)
+                })
+                .collect();
+            corners.push(xyzw);
+        }
+        // -0.0 - w is -w exactly (as the console's negation modifier).
+        let zero = self.s.m.f32(0x8000_0000);
+        let mut culled = self.s.m.bool(false);
+        for axis in 0..2usize {
+            // All three past +w, then all three past -w, on this axis.
+            for side in [pred::OGT, pred::OLT] {
+                let mut all = self.s.m.bool(true);
+                for c in &corners {
+                    let (v, w) = (c[axis], c[3]);
+                    let limit = if side == pred::OGT { w } else { self.s.m.bin(b, Bin::Sub, zero, w) };
+                    let out = self.s.m.cmp(b, side, v, limit);
+                    all = self.s.m.bin(b, Bin::And, all, out);
+                }
+                culled = self.s.m.bin(b, Bin::Or, culled, all);
+            }
+        }
+        let z = self.s.m.i32(0);
+        let value = self.s.m.select(b, culled, z, packed);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let (wmask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+        self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, iu, value, iu, iu, iu, wmask, align]);
+        self.s.m.terminate(b, Term::Br(done));
+        self.s.m.terminate(done, Term::Ret);
+    }
+
+    /// One dword of raw buffer `h` at byte `at`, as an integer, in block `b`.
+    fn raw_load_in(&mut self, b: usize, h: V, at: V) -> V {
+        let (u, align, mask) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4), self.s.m.i8(1));
+        let r = self.s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, at, u, mask, align]);
+        let x = self.s.m.extract(b, r, 0);
+        self.s.m.cast(b, Cast::Bitcast, x, self.s.t.i32)
     }
 
     /// The DXIL block a branch from IR block `from` to `to` goes to.

@@ -391,6 +391,20 @@ différents (`barycentric_stage_draws_as_native_barycentrics`). Tous passent sur
 et WARP, le 2026-11-28. En jeu (essai de 01:04) : les cheveux sont dessinés, 41 pipelines « graphics + barycentrics »
 faits, aucun refusé.
 
+## Repli mesh : sortie dimensionnée par les comptes vus, élimination (2026-11-28, désactivés par défaut, non mesurés)
+
+Désactivés tant qu'un essai de référence (`VICTORY_CARD_SPANS=1` et l'échantillonneur `/proc`) ne les a pas
+mesurés (point c du plan d'optimisation) :
+
+- `VICTORY_MESH_FIT=1` : une exécution mesh indirecte par le repli prend un tampon de sortie pour deux fois le
+  plus grand compte de groupes vu (au moins 256, une puissance de deux, jamais plus que le plafond) au lieu des
+  64 Mio entiers. Les plus grands comptes vus en jeu : 652 et 124 groupes (2 à 19 Mo). Les comptes arrivent un
+  tour plus tard, de mots que le processeur lit déjà : aucun travail processeur nouveau.
+- `VICTORY_MESH_CULL=1` : le compute shader du repli élimine chaque primitive dont les trois coins sont au-delà
+  du même plan latéral (x ou y au-delà de +-w), après une barrière de groupe. Test d'image : aucun texel ne
+  change (GTX 1070 et WARP). Fait partie de la traduction (clé du cache).
+- memwatch montre les tampons du repli sur leur propre ligne.
+
 ## À mesurer d'abord (build diagnostics)
 
 1. Exceptions des instructions propres à la console : la ligne `a console CPU instruction this CPU lacks` et les

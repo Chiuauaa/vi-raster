@@ -1882,6 +1882,48 @@ fn list_number(name: &str) -> Option<u32> {
 /// budget buffers, a run late).
 static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The largest group count an indirect mesh record asked for since the
+/// start (from the same notes as [`MESH_GROUPS`], never reset): what
+/// [`mesh_fit`] sizes the fallback's output for.
+static MESH_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Groups an indirect mesh execution through the fallback is given room
+/// for before any record was seen ([`mesh_fit`]).
+const MESH_FIT_FLOOR: u32 = 256;
+
+/// Whether indirect mesh executions through the fallback size their output
+/// by the largest group count seen ([`mesh_fit`]; `VICTORY_MESH_FIT=1`; off
+/// by default until measured: the whole cap, as before).
+fn mesh_fit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_FIT").is_some_and(|v| v == "1"))
+}
+
+/// The groups an indirect mesh execution through the fallback whose output
+/// buffer holds at most `cap` groups is given room for: twice the largest
+/// group count a record asked for so far (at least [`MESH_FIT_FLOOR`]),
+/// rounded up to a power of two, and never more than `cap`.
+///
+/// Why: such an execution's counts are on the card, so it took a buffer of
+/// the whole cap (64 MiB) for each list that ran one, while the largest
+/// count asked in the world was 652 groups, and 124 in another run (GTX
+/// 1070, 2026-11-27 and -28): a buffer of 2-29 KB a group needs 2-19 MB.
+/// The counts are read a run late from words the CPU already reads (the
+/// list's budget notes): nothing new is read. A record past the room is
+/// cut, as one past the cap always was (the plan clamps to it), until the
+/// next lists see the larger count.
+pub(crate) fn mesh_fit(cap: u32) -> u32 {
+    if !mesh_fit_on() {
+        return cap;
+    }
+    fit_groups(MESH_SEEN.load(Ordering::Relaxed), cap)
+}
+
+/// [`mesh_fit`] for a largest count `seen`.
+fn fit_groups(seen: u32, cap: u32) -> u32 {
+    seen.saturating_mul(2).max(MESH_FIT_FLOOR).checked_next_power_of_two().unwrap_or(u32::MAX).min(cap)
+}
+
 /// Indirect records that ran empty for want of their list's budget, and the
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2064,6 +2106,8 @@ static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 pub(crate) struct CardScratch {
     buffer: ID3D12Resource,
     size: u64,
+    /// A mesh fallback buffer (also counted as [`crate::memwatch::Kind::MeshCard`]).
+    mesh: bool,
 }
 
 // SAFETY: a D3D12 resource, free-threaded; its holder uses it from one
@@ -2073,13 +2117,24 @@ unsafe impl Send for CardScratch {}
 impl CardScratch {
     fn new(buffer: ID3D12Resource, size: u64) -> Self {
         crate::memwatch::made(crate::memwatch::Kind::ListCard, size);
-        CardScratch { buffer, size }
+        CardScratch { buffer, size, mesh: false }
+    }
+
+    /// A mesh fallback buffer ([`HostList::mesh_out`], [`HostList::mesh_plan`]).
+    fn new_mesh(buffer: ID3D12Resource, size: u64) -> Self {
+        crate::memwatch::made(crate::memwatch::Kind::MeshCard, size);
+        let mut made = Self::new(buffer, size);
+        made.mesh = true;
+        made
     }
 }
 
 impl Drop for CardScratch {
     fn drop(&mut self) {
         crate::memwatch::gone(crate::memwatch::Kind::ListCard, self.size);
+        if self.mesh {
+            crate::memwatch::gone(crate::memwatch::Kind::MeshCard, self.size);
+        }
     }
 }
 
@@ -7589,6 +7644,14 @@ impl HostList {
                 let words = at as *mut u32;
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
                 MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
+                let was = MESH_SEEN.fetch_max(largest, Ordering::Relaxed);
+                if largest > was && fit_groups(largest, u32::MAX) > fit_groups(was, u32::MAX) {
+                    tracing::info!(
+                        largest,
+                        room = fit_groups(largest, u32::MAX),
+                        "indirect mesh executions through the fallback: a larger group count seen, more room from now on (VICTORY_MESH_FIT)"
+                    );
+                }
                 MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
@@ -7740,7 +7803,7 @@ impl HostList {
                 let alloc = grown_size(prev, needed);
                 let buffer = host()?.uav_buffer(alloc)?;
                 name(&buffer, || format!("{what} {alloc:#x}"));
-                CardScratch::new(buffer, alloc)
+                CardScratch::new_mesh(buffer, alloc)
             }
         };
         let buffer = made.buffer.clone();
@@ -11832,6 +11895,23 @@ mod window_mode_tests {
 /// `needed`: doubled, or as needed, in 64 KiB steps.
 fn grown_size(prev: u64, needed: u64) -> u64 {
     prev.saturating_mul(2).max(needed).next_multiple_of(64 << 10)
+}
+
+#[cfg(test)]
+mod mesh_fit_tests {
+    /// Twice the largest count seen, a power of two, at least the floor and
+    /// never past the cap.
+    #[test]
+    fn the_room_is_twice_the_largest_count_seen_within_the_cap() {
+        use super::{MESH_FIT_FLOOR, fit_groups};
+        assert_eq!(fit_groups(0, 2299), MESH_FIT_FLOOR);
+        assert_eq!(fit_groups(124, 2299), 256);
+        assert_eq!(fit_groups(129, 2299), 512);
+        assert_eq!(fit_groups(652, 2299), 2048);
+        assert_eq!(fit_groups(1200, 2299), 2299);
+        assert_eq!(fit_groups(100, 64), 64);
+        assert_eq!(fit_groups(u32::MAX, 65_535), 65_535);
+    }
 }
 
 #[cfg(test)]

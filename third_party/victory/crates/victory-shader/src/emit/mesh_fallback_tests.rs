@@ -17,7 +17,12 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// The compute form of the triangle mesh program of `mod.rs`.
 fn triangle_fallback(prim: u32, reach: f32) -> MeshFallback {
-    let (bytes, native) = triangle_mesh_program(prim, reach);
+    triangle_fallback_from(prim, reach, super::tests::X_FROM_LEFT_EDGE)
+}
+
+/// [`triangle_fallback`] with the corners' x from the inline constant `x_from`.
+fn triangle_fallback_from(prim: u32, reach: f32, x_from: u32) -> MeshFallback {
+    let (bytes, native) = super::tests::triangle_mesh_program_from(prim, reach, x_from);
     let c = Container::parse(&bytes).unwrap();
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
     let st = structure::structure(&p).unwrap();
@@ -177,6 +182,48 @@ fn fallback_triangles_draw_as_mesh_triangles() {
             }
         }
         eprintln!("{label}: fallback triangles drew");
+        ran += 1;
+    }
+    assert!(ran > 0 || Host::new(false).is_err(), "no device ran");
+}
+
+/// `VICTORY_MESH_CULL=1`: the compute form culls what lies wholly past a
+/// side plane and nothing else. A triangle over the whole target (two of
+/// its corners past the view, on two sides) and one over part of it draw
+/// texel for texel as without culling; one wholly right of the view draws
+/// nothing.
+/// dxil.dll, where there is one, takes the compute form with its tail.
+#[test]
+fn culling_in_the_fallback_changes_no_texel() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let ps = constant_ps();
+    let with = |cull: bool, reach: f32, x_from: u32| {
+        super::TEST_MESH_CULL.set(Some(cull));
+        let f = triangle_fallback_from(TRIANGLE, reach, x_from);
+        super::TEST_MESH_CULL.set(None);
+        f
+    };
+    let culled = with(true, 4.0, super::tests::X_FROM_LEFT_EDGE);
+    validate("culling compute form", &culled.cs.dxil);
+    assert_ne!(culled.cs.dxil, with(false, 4.0, super::tests::X_FROM_LEFT_EDGE).cs.dxil, "the switch changed nothing");
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            continue;
+        };
+        for reach in [4.0f32, 1.3] {
+            for groups in [1, 3] {
+                let x = super::tests::X_FROM_LEFT_EDGE;
+                let plain = fallback_draw(&host, &with(false, reach, x), &ps, groups).unwrap_or_else(|e| panic!("{label}: {e}"));
+                let cut = fallback_draw(&host, &with(true, reach, x), &ps, groups).unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert!(plain.iter().any(|t| t[3] != 0.0), "{label}, reach {reach}: the plain draw lit nothing");
+                assert_eq!(plain, cut, "{label}, reach {reach}, {groups} groups: culling changed texels");
+            }
+        }
+        let away = with(true, 4.0, super::tests::X_FROM_RIGHT_OF_VIEW);
+        let texels = fallback_draw(&host, &away, &ps, 2).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(texels.iter().all(|t| t[3] == 0.0), "{label}: a triangle right of the view lit texels");
+        eprintln!("{label}: culling changed nothing drawn");
         ran += 1;
     }
     assert!(ran > 0 || Host::new(false).is_err(), "no device ran");

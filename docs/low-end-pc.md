@@ -437,6 +437,20 @@ barycentrics for a triangle list and a strip, perspective and noperspective, on 
 (`barycentric_stage_draws_as_native_barycentrics`). All pass on the GTX 1070 (vkd3d-proton master under Wine)
 and WARP, 2026-11-28. In game (01:04 run): the hair draws, 41 "graphics + barycentrics" pipelines made, none refused.
 
+## Mesh fallback: output sized by the counts seen, culling (2026-11-28, off by default, not measured)
+
+Both off until a baseline run with `VICTORY_CARD_SPANS=1` and the `/proc` sampler measures them (item c of the
+optimisation plan):
+
+- `VICTORY_MESH_FIT=1`: an indirect mesh execution through the fallback takes an output buffer for twice the
+  largest group count seen so far (at least 256 groups, a power of two, never past the cap) instead of the whole
+  64 MiB cap. The largest counts seen in the world were 652 and 124 groups (2-19 MB). The counts come a run late
+  from words the CPU already reads (the list's budget notes): no new CPU work.
+- `VICTORY_MESH_CULL=1`: the fallback's compute shader culls each primitive whose three corners lie past the same
+  side plane (x or y beyond +-w), after a group barrier; the vertex shader then reads one cache line for culled
+  primitives. Picture test: culling changes no texel (GTX 1070 and WARP). Part of the translation (cache key).
+- memwatch shows the fallback's buffers as their own line ("mesh fallback buffers (of the card scratch)").
+
 ## Stability: `VICTORY_SHADER_LOOP_LIMIT` is ignored by release builds (found 2026-11-27, not fixed)
 
 The `linux-nvidia` and `linux-amd` profiles (and `docs/running-gta6.md`) set `VICTORY_SHADER_LOOP_LIMIT=256`, but
