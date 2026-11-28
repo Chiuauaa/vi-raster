@@ -3811,6 +3811,7 @@ impl State {
             records,
             cap,
             vertices_per_group: f.layout.vertices_per_group(),
+            whole: f.cap(),
         };
         let Some(bytes) = spec.bytes() else {
             once!(stride, records, "an indirect mesh execution the fallback cannot plan: dropped");

@@ -2985,6 +2985,7 @@ void main(uint3 group : SV_GroupID) {
         const STRIDE: u32 = 16;
         const CAP: u32 = 1000;
         const VPG: u32 = 96;
+        const WHOLE: u32 = 65_535;
         // (Past the cap, within the clamp's 65,535: the clamp leaves a
         // record asking for more empty.)
         let records: [[u32; 3]; 5] = [[3, 1, 1], [700, 1, 1], [60_000, 1, 1], [9, 0, 1], [40, 1, 1]];
@@ -2993,12 +2994,16 @@ void main(uint3 group : SV_GroupID) {
             let Some(mut gpu) = WarpHarness::on(software) else {
                 continue;
             };
-            let pass = compile(&gpu.device, mesh_plan::SOURCE, "mesh plan").expect("the mesh plan must compile");
             let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
             let sig = gpu.signature(2, mesh_plan::DISPATCH_STRIDE);
-            for count in [None, Some(3u32), Some(99)] {
+            // Both forms: without VICTORY_MESH_FIT (no budget view, nothing
+            // counted) and the counting one.
+            for (fit, count) in [false, true].into_iter().flat_map(|f| [None, Some(3u32), Some(99)].map(move |c| (f, c))) {
+                let pass = compile(&gpu.device, &mesh_plan::source(fit), "mesh plan").expect("the mesh plan must compile");
                 let n = records.len() as u32;
-                let spec = mesh_plan::Spec { stride: STRIDE, records: n, cap: CAP, vertices_per_group: VPG };
+                // A room less than the whole cap, as VICTORY_MESH_FIT makes:
+                // the record of 60,000 is cut and counted.
+                let spec = mesh_plan::Spec { stride: STRIDE, records: n, cap: CAP, vertices_per_group: VPG, whole: WHOLE };
                 let bytes = spec.bytes().unwrap();
                 let (src, src_ptr, _) = gpu.shared_buffer(u64::from(STRIDE * n));
                 let (counter, count_ptr, count_gpu) = gpu.shared_buffer(16);
@@ -3027,6 +3032,7 @@ void main(uint3 group : SV_GroupID) {
                         (&dst, dst.GetGPUVirtualAddress()),
                         count.map(|_| count_gpu),
                         (&plan, plan.GetGPUVirtualAddress()),
+                        fit.then_some(budget_gpu),
                         spec,
                     );
                     gpu.list.SetComputeRootSignature(&worker.root);
@@ -3046,9 +3052,14 @@ void main(uint3 group : SV_GroupID) {
                 let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
                 let words: Vec<u32> = (0..bytes as usize / 4).map(word).collect();
                 let want = mesh_plan::expected(&records, count, CAP, VPG);
-                assert_eq!(words, want, "software {software}, count {count:?}");
+                assert_eq!(words, want, "software {software}, fit {fit}, count {count:?}");
                 let largest = want[0];
                 assert_eq!([word(bytes as usize / 4), word(bytes as usize / 4 + 1)], [largest, largest], "groups run, count {count:?}");
+                // SAFETY: the list has run; the mapped budget words.
+                let cut = unsafe { budget_ptr.cast::<u32>().add(mesh_plan::CUT_AT as usize / 4).read_volatile() };
+                let want_cut = if fit { mesh_plan::expected_cut(&records, count, CAP, WHOLE) } else { 0 };
+                assert_eq!(cut, want_cut, "records cut, fit {fit}, count {count:?}");
+                assert!(!fit || cut > 0, "the test has a record to cut");
             }
             ran += 1;
         }

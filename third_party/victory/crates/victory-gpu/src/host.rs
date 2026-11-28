@@ -1894,7 +1894,7 @@ const MESH_FIT_FLOOR: u32 = 256;
 /// Whether indirect mesh executions through the fallback size their output
 /// by the largest group count seen ([`mesh_fit`]; `VICTORY_MESH_FIT=1`; off
 /// by default until measured: the whole cap, as before).
-fn mesh_fit_on() -> bool {
+pub(crate) fn mesh_fit_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_FIT").is_some_and(|v| v == "1"))
 }
@@ -1923,6 +1923,11 @@ pub(crate) fn mesh_fit(cap: u32) -> u32 {
 fn fit_groups(seen: u32, cap: u32) -> u32 {
     seen.saturating_mul(2).max(MESH_FIT_FLOOR).checked_next_power_of_two().unwrap_or(u32::MAX).min(cap)
 }
+
+/// Indirect mesh records through the fallback cut by the room
+/// `VICTORY_MESH_FIT` gave them (counted on the card, `mesh_plan::CUT_AT`,
+/// read with the list's other notes), since the last frame report.
+static MESH_FIT_CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Indirect records that ran empty for want of their list's budget, and the
 /// largest cost of one (told from 2^22 on), likewise.
@@ -7723,7 +7728,14 @@ impl HostList {
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                // The cut records' word only with VICTORY_MESH_FIT (only
+                // then does the plan's pass write it).
+                let fit = mesh_fit_on();
+                if fit {
+                    let cut = words.add(crate::indirect::mesh_plan::CUT_AT as usize / 4).read_volatile();
+                    MESH_FIT_CUT.fetch_add(u64::from(cut), Ordering::Relaxed);
+                }
+                for k in 0..if fit { 6 } else { 5 } {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -7758,7 +7770,8 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        // (The sixth word, the cut records', only with VICTORY_MESH_FIT.)
+        let zeros = [0u64, 4, 8, 12, 16, 20].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -7770,7 +7783,8 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            let n = if mesh_fit_on() { zeros.len() } else { zeros.len() - 1 };
+            list2.WriteBufferImmediate(n as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -7799,7 +7813,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, if mesh_fit_on() { 20 } else { 16 });
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -9795,6 +9809,13 @@ impl Meter {
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
             let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
+            let fit_cut = MESH_FIT_CUT.swap(0, Ordering::Relaxed) as f64 / frames;
+            if mesh_fit_on() {
+                tracing::info!(
+                    "VICTORY_MESH_FIT: {fit_cut:.2} indirect mesh records a frame cut by their room (counted on the card, nothing written past the buffer; more room from the next lists), room now {} groups",
+                    fit_groups(MESH_SEEN.load(Ordering::Relaxed), u32::MAX)
+                );
+            }
             tracing::info!(
                 "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
             );

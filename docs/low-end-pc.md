@@ -49,6 +49,11 @@ anyxboxx run --game-dir <your package> --console series-s `
   1280x720 or 4K) logs `FSR_API_DEBUG_ERROR: Shipping FSR4 configuration mismatch: maxUpscaleSize must be
   1920x1080; received ...` and later crashes with `0xC0000094` (divide by zero) in the title's upscaler code
   (`+0x28f03e8`, runs of 27/11 at 720p and 4K). Do not override it on Series S.
+  `anyxboxx run` now enforces it (905b8a41): on Series S, `VICTORY_OUTPUT`/`VICTORY_DISPLAY_MODE` become 1920x1080
+  over any profile, `--override` or inherited value. Low priority, later: finding and guarding the division
+  that zeroes (scale ratio, rounded internal size, jitter or mip bias) will need an explicit exception to that
+  rule (e.g. `VICTORY_OUTPUT_UNSAFE=1` letting the override through), or the test resolution never reaches the
+  title.
 - `VICTORY_PORT_CONSTANTS=1`: the title's 185 MB constants heap opened in place (no 17 MB/frame upload, no
   ~6,000 constant fills a frame on the CPU). Off by default upstream: check the log and the picture.
 - Mesh-shader draws (foliage among them) go through the mesh fallback on Pascal (`VICTORY_MESH_FALLBACK`, on by
@@ -450,6 +455,10 @@ optimisation plan):
   side plane (x or y beyond +-w), after a group barrier; the vertex shader then reads one cache line for culled
   primitives. Picture test: culling changes no texel (GTX 1070 and WARP). Part of the translation (cache key).
 - memwatch shows the fallback's buffers as their own line ("mesh fallback buffers (of the card scratch)").
+- With `VICTORY_MESH_FIT=1`, nothing is written or drawn past the fitted buffer (the plan cuts each record to
+  the room, as it always cut to the cap), and the records the room cuts are counted on the card (the plan's
+  counting form, budget word 5) and logged in the frame report (`VICTORY_MESH_FIT: ... records a frame cut`). Off,
+  the plan is the pass of before: no extra binding, write or read.
 
 ## Stability: `VICTORY_SHADER_LOOP_LIMIT` is ignored by release builds (found 2026-11-27, not fixed)
 
