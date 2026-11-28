@@ -123,7 +123,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna, set_thread_max_wave};
-pub use mesh_fallback::{MeshFallback, MeshLayout, SLOT_MESH_OUT, emit_mesh_compute, mesh_fallback_vs, translate_mesh_compute};
+pub use mesh_fallback::{
+    MeshFallback, MeshLayout, SLOT_MESH_OUT, SLOT_MESH_TABLE, TABLE_DWORDS, emit_mesh_compute, fetch_table, mesh_fallback_vs,
+    translate_mesh_compute,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -3273,6 +3276,15 @@ mod barycentric_tests {
         pixel(&words, PERSP_CENTER).unwrap()
     }
 
+    /// `f` translated as for a host without barycentrics, other vertices
+    /// copied through the interface (`VICTORY_BARY_FETCH=0`).
+    fn with_copies<R>(f: impl FnOnce() -> R) -> R {
+        let was = lower::TEST_FETCH.replace(Some(false));
+        let r = without_barycentrics(f);
+        lower::TEST_FETCH.set(was);
+        r
+    }
+
     /// `f` translated as for a host without barycentrics.
     fn without_barycentrics<R>(f: impl FnOnce() -> R) -> R {
         let was = lower::TEST_NO_BARYCENTRICS.replace(Some(true));
@@ -3296,7 +3308,7 @@ mod barycentric_tests {
         assert_eq!(bary.len(), 1, "{inputs:?}");
         let b = bary[0];
         // (`ISG1` carries no interpolation mode.)
-        assert_eq!((b.row, b.col, b.cols, b.kind), (Some(31), 0, 3, 0));
+        assert_eq!((b.row, b.col, b.cols, b.kind), (Some(31), 0, 2, 0));
         validate(&shader);
     }
 
@@ -3318,7 +3330,7 @@ mod barycentric_tests {
         ];
         let xy = container::SigElement { cols: 2, ..element("TEXCOORD", 0, 0) };
         let zw = container::SigElement { col: 2, cols: 2, ..element("NORMAL", 0, 0) };
-        let shader = without_barycentrics(|| pixel_with_inputs(&words, PERSP_CENTER, &[xy.clone(), zw.clone()]))
+        let shader = with_copies(|| pixel_with_inputs(&words, PERSP_CENTER, &[xy.clone(), zw.clone()]))
             .unwrap();
         let (features, inputs) = parts(&shader);
         assert_eq!(features & 0x2_0000, 0, "Barycentrics feature declared");
@@ -3349,6 +3361,30 @@ mod barycentric_tests {
         }
     }
 
+    /// Copies for `GetAttributeAtVertex` share a register when their
+    /// columns fit (all are constant): the xy and zw copies of one register
+    /// take one stand-in row, not two. Pixel shaders with 17 or more
+    /// stand-in rows killed NVIDIA's compiler (GTX 1070, 2026-11-27).
+    #[test]
+    fn vertex_copies_share_a_register() {
+        let words = [
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC80C_0200, // v_interp_p1_f32 v3, v0, attr0.z
+            v_add_f32(2, 2, 3),
+            exp_mrt0(2)[0],
+            exp_mrt0(2)[1],
+            0xBF81_0000,
+        ];
+        let xy = container::SigElement { cols: 2, ..element("TEXCOORD", 0, 0) };
+        let zw = container::SigElement { col: 2, cols: 2, ..element("NORMAL", 0, 0) };
+        let shader = with_copies(|| pixel_with_inputs(&words, PERSP_CENTER, &[xy, zw])).unwrap();
+        let (_, inputs) = parts(&shader);
+        let name = mesh_fallback::VERTEX_NAMES[1];
+        let rows: std::collections::BTreeSet<_> = inputs.iter().filter(|e| e.name == name).map(|e| e.row).collect();
+        assert_eq!(rows.len(), 1, "copies in {rows:?}: {inputs:?}");
+        validate(&shader);
+    }
+
     /// The trace's one-line signatures name each element's register and
     /// columns.
     #[test]
@@ -3357,7 +3393,7 @@ mod barycentric_tests {
         let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
         let shader = without_barycentrics(|| pixel(&words, PERSP_CENTER)).unwrap();
         let line = describe_signatures(&shader.dxil);
-        assert!(line.contains("VICTORYBARY0 @31.0+3 c9"), "{line}");
+        assert!(line.contains("VICTORYBARY0 @31.0+2 c9"), "{line}");
         assert!(line.contains("out [SV_Target0 @0.0+4 c9/sv16]"), "{line}");
         assert_eq!(describe_signatures(b"nope"), "not a container");
     }
@@ -3367,7 +3403,7 @@ mod barycentric_tests {
     /// itself) instead of `GetAttributeAtVertex`.
     #[test]
     fn vertex_values_without_the_host_feature_read_copies() {
-        let shader = without_barycentrics(|| first_half_pixel(false));
+        let shader = with_copies(|| first_half_pixel(false));
         let (features, inputs) = parts(&shader);
         assert_eq!(features & 0x2_0000, 0, "Barycentrics feature declared");
         assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
@@ -3380,6 +3416,48 @@ mod barycentric_tests {
         assert_eq!((copy.index, copy.cols, copy.row), (0, 4, Some(30)), "{copy:?}");
         assert!(inputs.iter().any(|e| e.name == mesh_fallback::BARY_NAME && e.row == Some(31)));
         assert!(inputs.iter().all(|e| e.name != mesh_fallback::VERTEX_NAMES[2]), "{inputs:?}");
+        validate(&shader);
+    }
+
+    /// Through the mesh fallback, a first half (P0 + i (P1 - P0) of an
+    /// attribute that differs at each vertex) draws the same whether vertex
+    /// 1 is fetched from the output buffer by `SV_PrimitiveID` or copied
+    /// through the interface, and the picture varies over the triangle: the
+    /// fetch reads the right primitive, corner and register.
+    #[test]
+    #[cfg(windows)]
+    fn fetched_vertices_draw_as_copied_ones() {
+        use super::host::Host;
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let f = super::mesh_fallback_tests::varying_mesh();
+        let fetched = without_barycentrics(|| first_half_pixel(false));
+        let copied = with_copies(|| first_half_pixel(false));
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            let a = super::mesh_fallback_tests::fallback_draw(&host, &f, &fetched, 1).unwrap_or_else(|e| panic!("{label} fetched: {e}"));
+            let b = super::mesh_fallback_tests::fallback_draw(&host, &f, &copied, 1).unwrap_or_else(|e| panic!("{label} copied: {e}"));
+            let worst = a.iter().zip(&b).map(|(x, y)| (x[0] - y[0]).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-5, "{label}: fetched and copied differ by {worst}");
+            let (lo, hi) = a.iter().fold((f32::MAX, f32::MIN), |(l, h), t| (l.min(t[0]), h.max(t[0])));
+            assert!(hi - lo > 0.25, "{label}: the attribute only from {lo} to {hi}");
+            eprintln!("{label}: fetched = copied, {lo}..{hi}");
+            ran += 1;
+        }
+        assert!(ran > 0 || Host::new(false).is_err(), "no device ran");
+    }
+
+    /// With other vertices fetched (the default), a first half reads vertex
+    /// 1 from the fallback's output buffer by `SV_PrimitiveID`: no copies
+    /// through the interface, the primitive id and the table instead.
+    #[test]
+    fn vertex_values_without_the_host_feature_are_fetched() {
+        let shader = without_barycentrics(|| first_half_pixel(false));
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0, "Barycentrics feature declared");
+        assert!(inputs.iter().all(|e| !mesh_fallback::VERTEX_NAMES.contains(&e.name.as_str())), "{inputs:?}");
+        assert!(inputs.iter().any(|e| e.name == "SV_PrimitiveID" && e.kind == 10), "{inputs:?}");
+        assert!(inputs.iter().any(|e| e.name == mesh_fallback::BARY_NAME && e.cols == 2), "{inputs:?}");
         validate(&shader);
     }
 

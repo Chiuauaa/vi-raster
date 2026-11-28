@@ -485,6 +485,12 @@ struct Lower<'a> {
     /// Mesh fallback ([`with_mesh_compute`]): the output buffer's handle,
     /// the byte offset of this group's record, and the layout.
     mesh_out: Option<(V, V, super::mesh_fallback::MeshLayout)>,
+    /// A fallback draw's pixel shader reading other vertices from the
+    /// output buffer ([`Lower::fetch_vertex`]): the buffer, the table, the
+    /// byte offset of the primitive's group record, the primitive's corner
+    /// indices, and per (input, column, vertex) the values read.
+    fetch: Option<(V, V, V, V)>,
+    fetched: Vec<((usize, u8, u8), V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// Mesh with `VICTORY_MESH_DYN_COUNTS=1`: where the counts of the
@@ -1750,10 +1756,48 @@ pub fn set_host_barycentrics(on: bool) {
 thread_local! {
     /// A test's choice for [`emulated_barycentrics`], for its thread only.
     pub(super) static TEST_NO_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// [`bary_fetch`] for the tests of this thread (`Some(false)`: copies).
+    pub(super) static TEST_FETCH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether barycentrics are read from inputs of the mesh fallback
 /// ([`set_host_barycentrics`]).
+/// Where the barycentric stand-ins go (`VICTORY_BARY_ROWS`): `after` the
+/// console's rows, or from the top register down (unset or anything else).
+/// Part of the translation: the shader cache keys on it.
+pub fn bary_rows_after() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BARY_ROWS").is_ok_and(|v| v.trim() == "after"))
+}
+
+/// The most registers barycentric stand-ins may take in a pixel shader
+/// (`VICTORY_BARY_MAX_ROWS`, 15; 32: no limit). Part of the translation:
+/// the shader cache keys on it.
+pub fn bary_max_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_BARY_MAX_ROWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15))
+}
+
+/// Whether a fallback draw's pixel shader reads vertices 1 and 2 from the
+/// output buffer (`VICTORY_BARY_FETCH`, on unless `0`: copies through the
+/// interface instead, as before). Part of the translation: the shader
+/// cache keys on it.
+pub fn bary_fetch() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FETCH.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BARY_FETCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether vertex copies share registers (`VICTORY_BARY_PACK`, on unless
+/// `0`). Part of the translation: the shader cache keys on it.
+pub fn bary_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BARY_PACK").map_or(true, |v| v.trim() != "0"))
+}
+
 pub(super) fn emulated_barycentrics() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_NO_BARYCENTRICS.get() {
@@ -2411,6 +2455,8 @@ impl<'a> Lower<'a> {
             wave_rank: None,
             flat: None,
             mesh_out: None,
+            fetch: None,
+            fetched: Vec::new(),
             no_barrier,
             mesh_dyn,
             mesh_dyn_counts_v: None,
@@ -3496,7 +3542,7 @@ impl<'a> Lower<'a> {
         }
         if emulated_barycentrics() {
             return match self.bary_input(mode) {
-                Some(id) => self.load_any_input(id, index + 1),
+                Some(id) => self.load_any_input(id, index),
                 None => Val::Missing("barycentrics without a spare input register"),
             };
         }
@@ -12149,6 +12195,12 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        if emulated_barycentrics() && k > 0 && bary_fetch() {
+            if let Some(x) = self.fetch_vertex(id, col, k) {
+                let entry = self.s.entry;
+                return self.s.m.cast(entry, Cast::Bitcast, x, self.s.t.f32);
+            }
+        }
         if emulated_barycentrics() {
             // Vertex 0 is the provoking vertex: the constant element itself.
             let copy = if k == 0 { Some(id) } else { self.vertex_copy(id, k) };
@@ -12193,10 +12245,34 @@ impl<'a> Lower<'a> {
     /// The highest input register no element holds, for the inputs that
     /// stand in for barycentrics (from the top, clear of the console's
     /// attribute rows, which count from 0).
+    ///
+    /// With `VICTORY_BARY_ROWS=after` ([`bary_rows_after`]): the lowest free
+    /// register after the console's own rows instead, so the stand-ins sit
+    /// right after them with no gap (a test of the NVIDIA compiler crash on
+    /// stand-ins at the top registers).
+    ///
+    /// At most [`bary_max_rows`] registers go to stand-ins: NVIDIA's
+    /// compiler (GTX 1070, driver 580) died making every fallback pipeline
+    /// whose pixel shader had 17 or more stand-in registers, and made all
+    /// with 15 or fewer (runs of 2026-11-27, `docs/low-end-pc.md`). Past it
+    /// the shader does not translate for this host and its pipelines are
+    /// refused, instead of the driver taking the process down.
     fn spare_input_row(&self) -> Option<u32> {
-        (0..super::mesh_fallback::INPUT_ROWS)
-            .rev()
-            .find(|&r| self.s.inputs.iter().all(|e| e.row != Some(r)))
+        let mine = |e: &SigElement| {
+            e.name == super::mesh_fallback::BARY_NAME || super::mesh_fallback::VERTEX_NAMES.contains(&e.name.as_str())
+        };
+        let mut taken: Vec<u32> = self.s.inputs.iter().filter(|e| mine(e)).filter_map(|e| e.row).collect();
+        taken.sort_unstable();
+        taken.dedup();
+        if taken.len() >= bary_max_rows() {
+            return None;
+        }
+        let free = |r: &u32| self.s.inputs.iter().all(|e| e.row != Some(*r));
+        if bary_rows_after() {
+            let start = self.s.inputs.iter().filter(|e| !mine(e)).filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+            return (start..super::mesh_fallback::INPUT_ROWS).find(free);
+        }
+        (0..super::mesh_fallback::INPUT_ROWS).rev().find(free)
     }
 
     /// The input that stands in for `SV_Barycentrics` of interpolation
@@ -12220,7 +12296,7 @@ impl<'a> Lower<'a> {
             interp: mode,
             row: Some(row),
             col: 0,
-            cols: 3,
+            cols: 2,
             usage: 0,
             half: false,
         });
@@ -12234,6 +12310,113 @@ impl<'a> Lower<'a> {
     /// first column as its index (unique: a register can hold several
     /// elements), which the mesh fallback's vertex shader fills from
     /// vertex `k` of its primitive.
+    /// Vertex `k` (1 or 2) of a constant input element's channel `col`,
+    /// as an integer, read from the mesh fallback's output buffer (the
+    /// root SRV `t<SLOT_MESH_OUT>`) where its table (the root CBV
+    /// `b<SLOT_MESH_TABLE>`, [`super::mesh_fallback::fetch_table`]) says
+    /// that register column is, for primitive `SV_PrimitiveID`: the draws
+    /// of the fallback start at vertex 0, one instance, three vertices a
+    /// primitive, so the primitive id is the vertex number over 3, as the
+    /// fallback's vertex shader finds its primitive. A column no vertex
+    /// output holds keeps vertex 0's value (the element itself). Replaces
+    /// the copies through the interface ([`Lower::vertex_copy`]): pixel
+    /// shaders whose inputs filled every register with them killed NVIDIA's
+    /// compiler (GTX 1070, 2026-11-27).
+    fn fetch_vertex(&mut self, id: usize, col: u8, k: u8) -> Option<V> {
+        use super::mesh_fallback::{CORNER_BITS, SLOT_MESH_OUT, SLOT_MESH_TABLE, TABLE_HEAD, TABLE_NONE};
+        if let Some(&(_, v)) = self.fetched.iter().find(|(key, _)| *key == (id, col, k)) {
+            return Some(v);
+        }
+        let row = self.s.inputs[id].row?;
+        let abs_col = self.s.inputs[id].col + col;
+        let b = self.s.entry;
+        let (buffer, table, base, packed) = match self.fetch {
+            Some(f) => f,
+            None => {
+                let prim = self.primitive_id_input()?;
+                let Val::I32(prim) = self.load_any_input(prim, 0) else { return None };
+                let buffer = self.s.root_srv_handle(SLOT_MESH_OUT);
+                let table = self.s.root_cbv_handle(SLOT_MESH_TABLE);
+                let head = |l: &mut Self, i: u32| {
+                    let r = l.s.m.i32(0);
+                    let ret = l.s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, l.s.t.cbuf_ret, 59, &[table, r]);
+                    l.s.m.extract(b, ret, i)
+                };
+                let slots = head(self, 0);
+                let record = head(self, 1);
+                let group = self.s.m.bin(b, Bin::UDiv, prim, slots);
+                let slot = self.s.m.bin(b, Bin::URem, prim, slots);
+                let base = self.s.m.bin(b, Bin::Mul, group, record);
+                let four = self.s.m.i32(4);
+                let at = self.s.m.bin(b, Bin::Mul, slot, four);
+                let at = self.s.m.bin(b, Bin::Add, base, at);
+                let packed = self.raw_dword(buffer, at);
+                let f = (buffer, table, base, packed);
+                self.fetch = Some(f);
+                f
+            }
+        };
+        // Header dwords 2 and 3: vertex 0's offset, a vertex's bytes.
+        let r0 = self.s.m.i32(0);
+        let head = self.s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[table, r0]);
+        let v_base = self.s.m.extract(b, head, 2);
+        let v_bytes = self.s.m.extract(b, head, 3);
+        let entry_at = TABLE_HEAD as u32 + row * 4 + u32::from(abs_col);
+        let er = self.s.m.i32(entry_at / 4);
+        let ret = self.s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[table, er]);
+        let dword = self.s.m.extract(b, ret, entry_at % 4);
+        let shift = self.s.m.i32(u32::from(k) * CORNER_BITS);
+        let vertex = self.s.m.bin(b, Bin::LShr, packed, shift);
+        let mask = self.s.m.i32(0x1FF);
+        let vertex = self.s.m.bin(b, Bin::And, vertex, mask);
+        let at = self.s.m.bin(b, Bin::Mul, vertex, v_bytes);
+        let at = self.s.m.bin(b, Bin::Add, at, v_base);
+        let at = self.s.m.bin(b, Bin::Add, at, base);
+        let four = self.s.m.i32(4);
+        let off = self.s.m.bin(b, Bin::Mul, dword, four);
+        let at = self.s.m.bin(b, Bin::Add, at, off);
+        let value = self.raw_dword(buffer, at);
+        // A column no vertex output holds: vertex 0's own value.
+        let none = self.s.m.i32(TABLE_NONE);
+        let missing = self.s.m.cmp(b, pred::EQ, dword, none);
+        let Val::I32(own) = self.load_any_input(id, col) else { return None };
+        let value = self.s.m.select(b, missing, own, value);
+        self.fetched.push(((id, col, k), value));
+        Some(value)
+    }
+
+    /// One dword of raw buffer `h` at byte `at`, in the entry block.
+    fn raw_dword(&mut self, h: V, at: V) -> V {
+        let b = self.s.entry;
+        let (u, align, mask) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4), self.s.m.i8(1));
+        let r = self.s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, at, u, mask, align]);
+        let x = self.s.m.extract(b, r, 0);
+        self.s.m.cast(b, Cast::Bitcast, x, self.s.t.i32)
+    }
+
+    /// The pixel shader's `SV_PrimitiveID` input, declared on a spare
+    /// register if the console's signature has none (a built-in on the
+    /// host: it takes no interface location).
+    fn primitive_id_input(&mut self) -> Option<usize> {
+        if let Some(id) = self.s.inputs.iter().position(|e| e.kind == 10) {
+            return Some(id);
+        }
+        let row = (0..super::mesh_fallback::INPUT_ROWS).rev().find(|r| self.s.inputs.iter().all(|e| e.row != Some(*r)))?;
+        self.s.inputs.push(SigElement {
+            name: "SV_PrimitiveID".into(),
+            index: 0,
+            kind: 10,
+            comp: 5,
+            interp: 1,
+            row: Some(row),
+            col: 0,
+            cols: 1,
+            usage: 0,
+            half: false,
+        });
+        Some(self.s.inputs.len() - 1)
+    }
+
     fn vertex_copy(&mut self, id: usize, k: u8) -> Option<usize> {
         let name = *super::mesh_fallback::VERTEX_NAMES.get(usize::from(k))?;
         let of = self.s.inputs[id].clone();
@@ -12242,16 +12425,49 @@ impl<'a> Lower<'a> {
         if let Some(copy) = self.s.inputs.iter().position(same) {
             return Some(copy);
         }
-        let spare = self.spare_input_row()?;
+        // Packed beside other copies where their row has room (all copies
+        // are constant, so they may share a register), else a spare row:
+        // pixel shaders with 17 or more stand-in rows killed NVIDIA's
+        // compiler (run of 2026-11-27, `docs/low-end-pc.md`).
+        let (spare, col) = match self.packed_copy_place(of.cols) {
+            Some(place) => place,
+            None => (self.spare_input_row()?, of.col),
+        };
         self.s.inputs.push(SigElement {
             name: name.into(),
             index,
             interp: 1,
             row: Some(spare),
+            col,
             usage: 0,
             ..of
         });
         Some(self.s.inputs.len() - 1)
+    }
+
+    /// A register already holding only vertex copies with `cols` free
+    /// columns in a row, and the first of them (`VICTORY_BARY_PACK=0`: none,
+    /// each copy takes a register of its own, as before).
+    fn packed_copy_place(&self, cols: u8) -> Option<(u32, u8)> {
+        if !bary_pack() {
+            return None;
+        }
+        let copy = |e: &SigElement| super::mesh_fallback::VERTEX_NAMES.contains(&e.name.as_str());
+        let mut rows: Vec<u32> = self.s.inputs.iter().filter(|e| copy(e)).filter_map(|e| e.row).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows.into_iter().find_map(|row| {
+            let here: Vec<&SigElement> = self.s.inputs.iter().filter(|e| e.row == Some(row)).collect();
+            if !here.iter().all(|e| copy(e)) {
+                return None;
+            }
+            let used = here.iter().fold(0u8, |m, e| m | (((1u16 << e.cols) - 1) << e.col) as u8);
+            (0..=4u8.saturating_sub(cols)).find(|&c| {
+                let want = (((1u16 << cols) - 1) << c) as u8;
+                used & want == 0
+            })
+            .map(|c| (row, c))
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit

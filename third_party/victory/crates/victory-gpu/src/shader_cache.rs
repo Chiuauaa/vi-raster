@@ -127,6 +127,10 @@ fn build() -> [u8; 32] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_WAVE_LDS_LOOSE",
             "VICTORY_SCC_LOCAL_ANY",
+            "VICTORY_BARY_ROWS",
+            "VICTORY_BARY_PACK",
+            "VICTORY_BARY_MAX_ROWS",
+            "VICTORY_BARY_FETCH",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

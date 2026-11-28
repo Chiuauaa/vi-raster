@@ -54,6 +54,10 @@ pub(crate) struct Fallback {
     /// Root parameter of the output buffer's SRV in the draw.
     pub(crate) srv_param: u32,
     pub(crate) layout: MeshLayout,
+    /// Root parameter of the draw's root CBV `b<SLOT_MESH_TABLE>`, and the
+    /// buffer it names: where the pixel shader finds other vertices of its
+    /// primitive in the output buffer (`victory_shader::emit::fetch_table`).
+    pub(crate) table: Option<(u32, ID3D12Resource)>,
 }
 
 impl Fallback {
@@ -79,6 +83,36 @@ pub(crate) const MOST_GROUPS: u32 = 65_535;
 
 /// Default size limit of a list's output buffer, in MiB.
 const DEFAULT_OUT_MB: u64 = 64;
+
+/// The first shader hash of `shaders` listed in `VICTORY_FALLBACK_DENY`
+/// (16-digit hashes, comma separated, mesh or pixel).
+fn denied(shaders: &impl std::fmt::Debug) -> Option<String> {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_FALLBACK_DENY")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    });
+    if list.is_empty() {
+        return None;
+    }
+    let text = format!("{shaders:?}");
+    list.iter().find(|h| text.contains(h.as_str())).cloned()
+}
+
+/// Held while a fallback draw pipeline is made ([`serial`]).
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether fallback draw pipelines are made one at a time
+/// (`VICTORY_FALLBACK_SERIAL=1`; off by default: the driver deaths were not
+/// a race, the same pipeline killed the compiler alone, 20 times in 20).
+fn serial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FALLBACK_SERIAL").is_some_and(|v| v == "1"))
+}
 
 /// Size limit of a list's output buffer: `VICTORY_MESH_FALLBACK_MB` MiB
 /// ([`DEFAULT_OUT_MB`] when unset or not a number above 0).
@@ -140,6 +174,25 @@ fn out_view(kind: D3D12_ROOT_PARAMETER_TYPE, visibility: D3D12_SHADER_VISIBILITY
         },
         ShaderVisibility: visibility,
     }
+}
+
+/// Whether a translated pixel shader reads the vertex table: it declares
+/// `SV_PrimitiveID`, which only a fallback draw's pixel shader that fetches
+/// other vertices adds (the console's pixel shaders do not take it).
+fn reads_table(ps: &[u8]) -> bool {
+    victory_shader::emit::describe_signatures(ps).contains("SV_PrimitiveID")
+}
+
+/// An upload buffer holding the vertex table of `layout`
+/// (`victory_shader::emit::fetch_table`), 256-byte sized as a root CBV wants.
+fn table_buffer(layout: &MeshLayout) -> Option<ID3D12Resource> {
+    let table = victory_shader::emit::fetch_table(layout);
+    let bytes = (4 * table.len() as u64).next_multiple_of(256);
+    let (buffer, data) = host()?.upload_buffer(bytes)?;
+    // SAFETY: a fresh mapping of `bytes` bytes; the table is smaller.
+    unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, 4 * table.len()) };
+    crate::host::name(&buffer, || "mesh fallback vertex table".into());
+    Some(buffer)
 }
 
 /// Logs a mesh pipeline the fallback cannot make, once per reason.
@@ -253,7 +306,22 @@ pub(super) fn pipeline(
         ps.map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)).into_iter().collect();
     let super::host::Bindings { mut params, ranges: _ranges, samplers, stages } = bindings(&host.device, &pixel)?;
     let srv_param = params.len() as u32;
-    params.push(out_view(D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_SHADER_VISIBILITY_VERTEX));
+    // (The pixel shader reads it too when it fetches other vertices.)
+    params.push(out_view(D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_SHADER_VISIBILITY_ALL));
+    let table = match (ps_dxil, ps_dxil.is_some_and(|d| reads_table(d))) {
+        (Some(_), true) => {
+            let at = params.len() as u32;
+            let mut p = out_view(D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_SHADER_VISIBILITY_PIXEL);
+            p.Anonymous.Descriptor.ShaderRegister = u32::from(victory_shader::emit::SLOT_MESH_TABLE);
+            params.push(p);
+            let Some(buffer) = table_buffer(&f.layout) else {
+                tracing::warn!(?shaders, "no mesh fallback vertex table");
+                return None;
+            };
+            Some((at, buffer))
+        }
+        _ => None,
+    };
     let (root, root_blob) = match root_signature(&host.device, &params, &samplers, false) {
         Ok(root) => root,
         Err(e) => {
@@ -292,7 +360,12 @@ pub(super) fn pipeline(
         &[&vs.dxil, &code_bytes(&ps_code)],
         &state,
     );
-    super::trace_making("mesh fallback draw", &shaders);
+    // Refused before the driver sees it (`VICTORY_FALLBACK_DENY`): a
+    // pipeline that kills NVIDIA's compiler takes the process with it.
+    if let Some(hash) = denied(&shaders) {
+        tracing::warn!(?shaders, hash, "mesh fallback draw pipeline left out (VICTORY_FALLBACK_DENY)");
+        return None;
+    }
     if super::trace_on() {
         tracing::info!(
             ?shaders,
@@ -302,6 +375,13 @@ pub(super) fn pipeline(
             "pipeline trace: mesh fallback signatures"
         );
     }
+    // One fallback draw pipeline at a time (`VICTORY_FALLBACK_SERIAL=1`):
+    // a test of whether the driver deaths of 2026-11-27 were a race (they
+    // were not).
+    let _one = serial().then(|| SERIAL.lock().unwrap_or_else(|e| e.into_inner()));
+    // (After the lock: with one made at a time, a pipeline the driver dies
+    // on is the only "making" without its "made".)
+    super::trace_making("mesh fallback draw", &shaders);
     let made = if depth_bounds {
         graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &library_name)
     } else {
@@ -342,6 +422,7 @@ pub(super) fn pipeline(
             out_param,
             srv_param,
             layout: f.layout.clone(),
+            table,
         })),
     })
 }

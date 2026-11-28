@@ -3888,7 +3888,7 @@ impl State {
                 crate::host::transition(
                     out,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                 ),
             ]);
         }
@@ -3903,7 +3903,7 @@ impl State {
             unsafe {
                 l.ResourceBarrier(&[crate::host::transition(
                     out,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_COMMON,
                 )])
             }
@@ -3916,6 +3916,10 @@ impl State {
         // SAFETY: an open list with the draw bound; the buffers as above.
         unsafe {
             l.SetGraphicsRootShaderResourceView(f.srv_param, gpu);
+            // The pixel shader's table of where other vertices are.
+            if let Some((param, table)) = &f.table {
+                l.SetGraphicsRootConstantBufferView(*param, table.GetGPUVirtualAddress());
+            }
             l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             match run {
                 FallbackRun::Direct(groups) => l.DrawInstanced(f.vertices(groups), 1, 0, 0),
@@ -4727,21 +4731,27 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why(format!("indirect kind {kind}: structure builder not run"));
             return false;
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        #[cfg(feature = "diagnostics")]
-        let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
-        #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            if let Some(reason) = crate::pipeline::drop_reason(self.pipeline as This) {
+                crate::pipeline::note_why(format!("indirect kind {kind} without a host pipeline: {reason}"));
+            }
             return false;
         };
+        // (With the pipeline's shaders: the coverage table counts pipelines
+        // per reason.)
+        #[cfg(feature = "diagnostics")]
+        let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what} pipeline={}", p.name));
+        #[cfg(not(feature = "diagnostics"))]
+        let why = |_: &str| {};
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the

@@ -684,6 +684,18 @@ impl HostPipeline {
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
+                // What each stage takes and gives (`VICTORY_PIPELINE_TRACE=1`):
+                // the coverage table names the missing feature from it (a
+                // pixel shader reading SV_Barycentrics, for one).
+                if super::trace_on() {
+                    let describe = |i: usize| {
+                        stages
+                            .get(i)
+                            .and_then(|(s, _)| s.translated())
+                            .map_or("none".into(), |t| victory_shader::emit::describe_signatures(&t.host.dxil))
+                    };
+                    tracing::info!(?shaders, vs = %describe(0), ps = %describe(1), "pipeline trace: refused host pipeline signatures");
+                }
                 return None;
             }
         };
@@ -807,6 +819,12 @@ pub(super) fn bindings(device: &ID3D12Device, stages: &[(&Arc<Shader>, D3D12_SHA
             ),
         ] {
             for &slot in slots {
+                // The mesh fallback's output buffer and vertex table: the
+                // fallback's own pipelines add those parameters
+                // (`mesh_fallback`), not the title's arguments.
+                if slot == victory_shader::emit::SLOT_MESH_OUT && kind != D3D12_ROOT_PARAMETER_TYPE_UAV {
+                    continue;
+                }
                 let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                 // Ours, not the title's, stay root descriptors: the
                 // table of strides, the directory of title memory by

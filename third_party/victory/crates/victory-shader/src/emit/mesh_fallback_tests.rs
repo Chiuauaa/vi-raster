@@ -80,7 +80,7 @@ fn the_mesh_form_stays_a_mesh_shader() {
 }
 
 /// Draws `f` with the pixel shader `ps` through the fallback on `host`.
-fn fallback_draw(host: &Host, f: &MeshFallback, ps: &HostShader, groups: u32) -> Result<Vec<[f32; 4]>, String> {
+pub(super) fn fallback_draw(host: &Host, f: &MeshFallback, ps: &HostShader, groups: u32) -> Result<Vec<[f32; 4]>, String> {
     fallback_draw_records(host, f, ps, groups, Vec::new())
 }
 
@@ -106,6 +106,7 @@ fn fallback_draw_records(
         roots: vec![(0, Root::Constants(vec![0]))],
         out_param: root_view_param(&[&f.cs], SLOT_MESH_OUT, 2).ok_or("no output view")?,
         srv_param: root_view_param(&[&vs, ps], SLOT_MESH_OUT, 1).ok_or("no output view")?,
+        table_param: root_view_param(&[&vs, ps], super::SLOT_MESH_TABLE, 0),
         groups,
         layout: &f.layout,
         records,
@@ -217,6 +218,19 @@ fn element(name: &str, kind: u8, interp: u8, row: u32, usage: u8) -> super::cont
 /// 0.5, 0.5, 0.5, 1 at every vertex) and a per-primitive one (`PRIMCOLOR0`,
 /// row 0 of the primitive signature: 0.25, 0.75, 0.5, 1).
 fn attributed_mesh() -> MeshFallback {
+    mesh_with_attribute(0x0706_0606, 1)
+}
+
+/// [`attributed_mesh`] with TEXCOORD0 at register 0 (position at 1) holding
+/// (lane & 1, lane & 2, 0.5, 1) as floats: different at each vertex, so a
+/// pixel shader that reads another vertex's value shows which one it read.
+pub(super) fn varying_mesh() -> MeshFallback {
+    mesh_with_attribute(0x0706_0302, 0)
+}
+
+/// The mesh program of [`attributed_mesh`], `param0` the operand word of
+/// its `exp param0` and TEXCOORD0 at register `row` (position at the other).
+fn mesh_with_attribute(param0: u32, row: u32) -> MeshFallback {
     use crate::native::{MeshIo, NativeProgram, StageIo, Usage, VsOutput};
     let [x, y] = [4.0f32.to_bits(), 2.0f32.to_bits()];
     let words = [
@@ -242,8 +256,8 @@ fn attributed_mesh() -> MeshFallback {
         TRIANGLE,
         0xF800_0941, // exp prim v9, off, off, off done
         0x0000_0009,
-        0xF800_020F, // exp param0 v6, v6, v6, v7
-        0x0706_0606,
+        0xF800_020F, // exp param0 (operands below)
+        param0,
         0xF800_021F, // exp param1 v8, v10, v6, v7 (per primitive)
         0x0706_0A08,
         0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
@@ -264,7 +278,7 @@ fn attributed_mesh() -> MeshFallback {
         layout: vec![],
         used: vec![],
         io: StageIo::Ms(MeshIo {
-            outputs: vec![output(1, 0), output(0, 0x81)],
+            outputs: vec![output(row as u8, 0), output(0, 0x81)],
             clip_cntl: 0,
             threads: 32,
             max_vertices: 32,
@@ -275,7 +289,7 @@ fn attributed_mesh() -> MeshFallback {
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let osg1 = super::container::signature(
-        &[element("SV_Position", 3, 0, 0, 0xF), element("TEXCOORD", 0, 0, 1, 0xF)],
+        &[element("SV_Position", 3, 0, 1 - row, 0xF), element("TEXCOORD", 0, 0, row, 0xF)],
         false,
     );
     let psg1 = super::container::signature(&[element("PRIMCOLOR", 0, 0, 0, 0xF)], false);
@@ -465,14 +479,15 @@ fn fallback_culls_past_the_requested_counts() {
 }
 
 /// A pixel shader as one translated for a host without barycentrics
-/// reads it: the stand-in weights (`BARY_NAME`, perspective, row 5) and
-/// vertex 1's copy of TEXCOORD0 (`VERTEX_NAMES[1]`, index 4: register 1,
-/// column 0; row 6). It writes (weights' sum, the copy's x, weight 1, 1).
+/// reads it: the stand-in weights of vertices 1 and 2 (`BARY_NAME`,
+/// perspective, row 5) and vertex 1's copy of TEXCOORD0 (`VERTEX_NAMES[1]`,
+/// index 4: register 1, column 0; row 6). It writes (the weights' sum, the
+/// copy's x, weight 1, 1).
 fn bary_stand_in_ps() -> HostShader {
     use super::bitcode::{Attr, Bin, Term};
     use super::mesh_fallback::{BARY_NAME, VERTEX_NAMES};
     let mut s = super::shader::Shader::new(true);
-    let bary = super::container::SigElement { cols: 3, ..element(BARY_NAME, 0, 2, 5, 7) };
+    let bary = super::container::SigElement { cols: 2, ..element(BARY_NAME, 0, 2, 5, 3) };
     let copy = super::container::SigElement { index: 4, ..element(VERTEX_NAMES[1], 0, 1, 6, 1) };
     s.inputs = vec![element("SV_Position", 3, 4, 0, 0), element("TEXCOORD", 0, 2, 1, 0), bary, copy];
     s.outputs = vec![element("SV_Target", 16, 0, 0, 0xF)];
@@ -482,9 +497,8 @@ fn bary_stand_in_ps() -> HostShader {
         let f32t = s.t.f32;
         s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &args)
     };
-    let [w0, w1, w2] = [load(&mut s, 2, 0), load(&mut s, 2, 1), load(&mut s, 2, 2)];
-    let sum = s.m.bin(b, Bin::Add, w0, w1);
-    let sum = s.m.bin(b, Bin::Add, sum, w2);
+    let [w1, w2] = [load(&mut s, 2, 0), load(&mut s, 2, 1)];
+    let sum = s.m.bin(b, Bin::Add, w1, w2);
     let values = [sum, load(&mut s, 3, 0), w1, s.m.f32(1.0f32.to_bits())];
     for (c, v) in values.into_iter().enumerate() {
         let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c as u8), v];
@@ -509,13 +523,14 @@ fn barycentric_stand_ins_take_the_pixel_shaders_registers() {
     let c = Container::parse(&vs.dxil).unwrap();
     let outputs = super::signature(c.part(crate::dxbc::FourCC::OSG1).unwrap().data).unwrap();
     let bary = outputs.iter().find(|e| e.name == BARY_NAME).unwrap();
-    assert_eq!((bary.row, bary.cols), (Some(5), 3));
+    assert_eq!((bary.row, bary.cols), (Some(5), 2));
     let copy = outputs.iter().find(|e| e.name == VERTEX_NAMES[1]).unwrap();
     assert_eq!((copy.row, copy.index), (Some(6), 4));
 }
 
-/// Through the fallback the stand-in weights add up to 1 and vary over the
-/// triangle, and vertex 1's copy holds TEXCOORD0 (0.5 at every vertex).
+/// Through the fallback the weights of vertices 1 and 2 stay within the
+/// triangle (each and their sum between 0 and 1) and vary over it, and
+/// vertex 1's copy holds TEXCOORD0 (0.5 at every vertex).
 #[test]
 fn barycentric_stand_ins_reach_the_pixel_shader() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -528,7 +543,7 @@ fn barycentric_stand_ins_reach_the_pixel_shader() {
         let texels = fallback_draw(&host, &f, &ps, 1).unwrap_or_else(|e| panic!("{label}: {e}"));
         let bad: Vec<_> = texels
             .iter()
-            .filter(|t| (t[0] - 1.0).abs() > 1e-4 || (t[1] - 0.5).abs() > 1e-5 || !(0.0..=1.0).contains(&t[2]))
+            .filter(|t| !(-1e-4..=1.0001).contains(&t[0]) || (t[1] - 0.5).abs() > 1e-5 || !(0.0..=1.0).contains(&t[2]))
             .collect();
         assert!(bad.is_empty(), "{label}: {} of 256 texels, first {:?}", bad.len(), bad[0]);
         let (lo, hi) = texels.iter().fold((f32::MAX, f32::MIN), |(l, h), t| (l.min(t[2]), h.max(t[2])));

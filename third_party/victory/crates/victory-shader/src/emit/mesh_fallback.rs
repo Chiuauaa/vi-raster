@@ -45,9 +45,48 @@ pub const SLOT_MESH_OUT: u8 = 251;
 
 /// The input a pixel shader translated for a host without barycentrics
 /// reads in place of `SV_Barycentrics` (`super::set_host_barycentrics`):
-/// three floats, which this vertex shader writes as 1 at its own corner and
-/// 0 at the other two.
+/// two floats, the weights of vertices 1 and 2 (the console's i and j; the
+/// weight of vertex 0 is never read), which this vertex shader writes as
+/// (0, 0), (1, 0) and (0, 1) at corners 0, 1 and 2.
 pub(crate) const BARY_NAME: &str = "VICTORYBARY";
+
+/// The root CBV `b<SLOT_MESH_TABLE>` in [`super::ROOT_CBV_SPACE`] of a
+/// fallback draw: where a pixel shader translated for a host without
+/// barycentrics finds vertices 1 and 2 of its primitive in the output
+/// buffer ([`fetch_table`]) instead of copies through the interface.
+pub const SLOT_MESH_TABLE: u8 = 251;
+
+/// Dwords of [`fetch_table`]: a header of [`TABLE_HEAD`], then one per
+/// input register and column (32 x 4).
+pub const TABLE_DWORDS: usize = TABLE_HEAD + 128;
+/// The table's header: primitive slots per group, bytes of a group's
+/// record, byte offset of vertex 0 in a record, bytes of a vertex.
+pub(crate) const TABLE_HEAD: usize = 8;
+/// A table entry for a register column no vertex output holds: the pixel
+/// shader keeps the provoking vertex's value (a per-primitive input is the
+/// same at every corner).
+pub const TABLE_NONE: u32 = u32::MAX;
+
+/// What a fallback draw's pixel shader reads to find another vertex of its
+/// primitive ([`SLOT_MESH_TABLE`]): the header, then for register `r`,
+/// column `c` (entry `TABLE_HEAD + 4r + c`) the dword of a vertex's outputs
+/// that this vertex shader writes there, or [`TABLE_NONE`]. The vertex
+/// shader keeps the mesh program's registers, so the table depends on the
+/// layout alone.
+pub fn fetch_table(layout: &MeshLayout) -> Vec<u32> {
+    let mut t = vec![0u32; TABLE_DWORDS];
+    t[0] = layout.max_primitives.max(1);
+    t[1] = layout.group_bytes();
+    t[2] = layout.vertex_base();
+    t[3] = 4 * layout.vertex_dwords();
+    for row in 0..32u32 {
+        for col in 0..4u8 {
+            t[TABLE_HEAD + (row as usize) * 4 + usize::from(col)] =
+                vertex_dwords(layout, row, col, 1)[0].unwrap_or(TABLE_NONE);
+        }
+    }
+    t
+}
 
 /// The constant inputs such a pixel shader reads in place of
 /// `GetAttributeAtVertex` for vertex 1 and 2 (index 0 is not used: vertex
@@ -74,7 +113,7 @@ pub(crate) const INPUT_ROWS: u32 = 32;
 
 /// Bits of a primitive dword per corner (a 9-bit index; the edge flag
 /// above it is not kept).
-const CORNER_BITS: u32 = 10;
+pub(crate) const CORNER_BITS: u32 = 10;
 
 /// Where a mesh program's compute form puts its outputs (see the module
 /// notes).
@@ -443,7 +482,8 @@ fn build_vs(layout: &MeshLayout, wanted: &[SigElement]) -> Result<Vec<u8>, Shade
             }
             Source::Bary => (0..u32::from(e.cols))
                 .map(|c| {
-                    let at = k(&mut s, c);
+                    // Column c is the weight of vertex c + 1.
+                    let at = k(&mut s, c + 1);
                     let mine = s.m.cmp(b, pred::EQ, corner, at);
                     let (one, nought) = (k(&mut s, 1f32.to_bits()), k(&mut s, 0));
                     s.m.select(b, mine, one, nought)

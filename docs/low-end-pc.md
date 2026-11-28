@@ -374,6 +374,58 @@ clamped indirect arguments) and "spare mesh fallback buffers", so the next run s
 ~5 GB. Unit tests for the spare pass; the victory-gpu suite on the GTX 1070 shows only the failures it had
 before (watch ×3, descriptor views ×1, anisotropic sampler mip ×1).
 
+## Barycentric stand-ins: the NVIDIA compiler crash (measured 2026-11-27, GTX 1070, driver 580)
+
+With the stand-ins on (`VICTORY_BARY_STANDINS` unset), `vkCreateGraphicsPipelines` died (0xc0000005 in the
+Unix call) during the first translation. `VICTORY_PIPELINE_TRACE=1` logs each mesh fallback pipeline's
+signatures before it is made; `gta6-pc-research/standin-components.py` counts them. Three runs:
+
+| run | layout | crashed on (stand-in registers) | largest made |
+|---|---|---|---|
+| A | stand-ins from register 31 down | 437f1c94 (17), 994f3767 (18) | 15 registers |
+| B | `VICTORY_BARY_ROWS=after`: right after the title's rows, no gap (highest location 26, 108 of 128 components) | 437f1c94 (17) | — |
+| C | vertex copies packed into shared registers (`VICTORY_BARY_PACK`, on) | 994f3767, 005fe88e, 41b1fbed (17 each) | 15 registers (437f1c94: 17 copies in 15 registers, made) |
+
+Not the 128-component limit as such (B crashed at 108), not the top registers (B), not `SV_IsFrontFace`, not
+a race: with the pipeline book (`VICTORY_PIPELINE_BOOK=1`, 83,539 pipelines) and `victory warm --these <n>`
+(one pipeline, one process, no game), `41b1fbed/b36c288f` and `72da0ba1/52f3df4a` killed the compiler **20 times
+in 20** each, and with `VICTORY_BARY_STANDINS=0` the same entries were refused cleanly. Deterministic, caused by
+the interface the stand-ins make: the five pixel shaders that killed it all had every one of the 31 user
+locations taken (107-108 components); none of ~260 with fewer did (2 of 7 with all 31 were made). A loop that
+denied each culprit and ran again found a new one each round (five), so it was stopped.
+
+**Now (`VICTORY_BARY_FETCH`, on): no copies through the interface.** A fallback draw's pixel shader reads
+vertices 1 and 2 of an attribute from the fallback's output buffer itself (root SRV `t251`, now visible to the
+pixel stage and left in `ALL_SHADER_RESOURCE`), by `SV_PrimitiveID`: every fallback draw starts at vertex 0 with
+one instance, three vertices a primitive, so the primitive id is the vertex number over 3, as the fallback's
+vertex shader finds its primitive (direct `DrawInstanced(n, 1, 0, 0)` and the plan's indirect draws "from vertex
+0"). Where a register column is in a vertex's record comes from a per-pipeline table (root CBV `b251`,
+`victory_shader::emit::fetch_table`): the fallback's vertex shader keeps the mesh program's registers, so the
+table depends on the mesh layout alone. The weights stand-in `VICTORYBARY` keeps its interpolation mode
+(perspective or linear/noperspective, centre/centroid/sample) and is two floats now, the weights of vertices 1
+and 2 (the console's i and j; vertex 0's was never read). So a pixel shader takes at most one extra register.
+`TRANSLATOR_VERSION` 4 (every shader translates again once).
+
+Checked: `fetched_vertices_draw_as_copied_ones` (an attribute different at each vertex, first-half
+interpolation through the fallback: fetched and copied pictures equal, varying 0.016-0.484, on the GTX 1070
+and WARP) and the other 30 barycentric and mesh fallback tests; the four book entries of the two culprit pairs
+made 12 times in 12 with `victory warm --these`. `VICTORY_BARY_FETCH=0`: copies as before (with packing,
+`VICTORY_BARY_PACK`, and at most `VICTORY_BARY_MAX_ROWS` stand-in registers). Test aids kept:
+`VICTORY_FALLBACK_DENY=<hashes>` (refuse those fallback pipelines before the driver sees them),
+`VICTORY_FALLBACK_SERIAL=1` (one at a time), `VICTORY_BARY_ROWS=after`.
+
+## Stability: `VICTORY_SHADER_LOOP_LIMIT` is ignored by release builds (found 2026-11-27, not fixed)
+
+The `linux-nvidia` and `linux-amd` profiles (and `docs/running-gta6.md`) set `VICTORY_SHADER_LOOP_LIMIT=256`, but
+`victory_shader::emit::loop_limit` reads the variable only in builds with the `diagnostics` feature; a release
+build keeps the built-in limit of 2^20 iterations per lane and loop entry. So the cut the profile documents ("at
+1024 the device was lost on an RTX 3060 Ti with the default 2-second timeout; 256 held") is not applied in the
+builds people run: a translated loop that never meets its exit can hold the card for seconds (TDR / device lost),
+not only cost frame time. Seen because the diagnostics run of 2026-11-27 logged "translated loops stop sooner
+limit=256" and, the value being part of the translation key, found none of the release build's 2,271 cached
+translations. Fix to decide (stability item, not performance): honour the variable in release builds too (it
+changes the translation key, so the first run retranslates), or drop it from the profiles and the docs.
+
 ## What to measure first (diagnostics build)
 
 1. Exceptions from console-only instructions: the log line `a console CPU instruction this CPU lacks` and the

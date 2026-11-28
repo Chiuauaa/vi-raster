@@ -2083,6 +2083,14 @@ impl Drop for CardScratch {
     }
 }
 
+/// How many drop reasons a frame report lists (`VICTORY_DROPS_LISTED`,
+/// 40 by default; diagnostics builds).
+#[cfg(feature = "diagnostics")]
+fn drops_listed() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_DROPS_LISTED").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40))
+}
+
 /// Mesh fallback buffers no list holds. Before, each host list kept the
 /// largest it had ever used for as long as it lived: an indirect mesh
 /// execution takes the whole cap (`VICTORY_MESH_FALLBACK_MB`, 64 MiB), and
@@ -9899,7 +9907,7 @@ impl Meter {
                     );
                     traffic::line(copy_stats_frames);
                     crate::copystat::log(copy_stats_frames);
-                    for (why, n) in drops.iter().take(40) {
+                    for (why, n) in drops.iter().take(drops_listed()) {
                         tracing::info!(
                             "dropped {:.1}/frame without a host pipeline: {why}",
                             *n as f64 / frames

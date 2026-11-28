@@ -577,16 +577,21 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
+    if let Some(why) = drop_reason(this) {
+        note_why(why);
+    }
+}
+
+/// Why a draw or dispatch of `this` has no host pipeline (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn drop_reason(this: This) -> Option<String> {
+    if this.is_null() {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
         skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| make::missing(&p.host))
-    };
-    if let Some(why) = why {
-        note_why(why);
     }
 }
 

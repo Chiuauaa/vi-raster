@@ -802,6 +802,9 @@ pub struct Fallback<'a> {
     pub out_param: u32,
     /// Root parameter of `t<SLOT_MESH_OUT>` in the graphics one.
     pub srv_param: u32,
+    /// Root parameter of `b<SLOT_MESH_TABLE>` in the graphics one, when
+    /// the pixel shader fetches other vertices (`super::fetch_table`).
+    pub table_param: Option<u32>,
     pub groups: u32,
     pub layout: &'a super::MeshLayout,
     /// Group counts of indirect records: when any, the compute pass is an
@@ -1136,7 +1139,7 @@ impl Host {
                         transition(
                             &out,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                         ),
                     ]);
                     list.SetPipelineState(pso);
@@ -1145,8 +1148,20 @@ impl Host {
                 None => None,
             };
             list.SetGraphicsRootSignature(root);
+            // (Kept until the list has run.)
+            let mut _table = None;
             if let (Some(f), Some(out)) = (fallback, &mesh_out) {
                 list.SetGraphicsRootShaderResourceView(f.srv_param, out.GetGPUVirtualAddress());
+                if let Some(param) = f.table_param {
+                    let table = super::fetch_table(f.layout);
+                    let size = (table.len() * 4).next_multiple_of(256) as u64;
+                    let b = make(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(size), D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
+                    let mut p = std::ptr::null_mut();
+                    b.Map(0, None, Some(&mut p)).map_err(err)?;
+                    std::ptr::copy_nonoverlapping(table.as_ptr(), p.cast::<u32>(), table.len());
+                    list.SetGraphicsRootConstantBufferView(param, b.GetGPUVirtualAddress());
+                    _table = Some(b);
+                }
             }
             for (param, arg) in &d.roots {
                 match arg {
