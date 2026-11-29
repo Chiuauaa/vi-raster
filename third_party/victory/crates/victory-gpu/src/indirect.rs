@@ -3083,10 +3083,10 @@ void main(uint3 group : SV_GroupID) {
         const CS: &str = r#"
 #define RS "RootConstants(num32BitConstants=1, b0), UAV(u0)"
 cbuffer C : register(b0) { uint value; };
-RWByteAddressBuffer out : register(u0);
+RWByteAddressBuffer dst : register(u0);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint i : SV_DispatchThreadID) { out.Store(i * 4, value + i); }
+void main(uint i : SV_DispatchThreadID) { dst.Store(i * 4, value + i); }
 "#;
         // 64 groups of 64 threads: 4,096 dwords, 16 KiB.
         const WORDS: usize = 64 * 64;

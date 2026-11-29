@@ -407,7 +407,17 @@ impl Meter {
 }
 
 /// Whether the device stamps the lists of copy queues.
+///
+/// Off unless `VICTORY_PASS_COPY_STAMPS=1`: on a GTX 1070 under Wine with
+/// vkd3d-proton (master 71cae09) a copy-queue list with timestamp queries
+/// and their resolve never finished (the plain copy did, in the same test:
+/// `pass_meter_times_a_copy_queue_list_or_says_untimed`, 2026-11-28), and in
+/// a run that would stall the title's copies. Copy spans are then counted
+/// as untimed.
 pub(crate) fn copy_queue_stamps(device: &ID3D12Device) -> bool {
+    if !std::env::var_os("VICTORY_PASS_COPY_STAMPS").is_some_and(|v| v == "1") {
+        return false;
+    }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
     // SAFETY: a plain query into a structure of the size said.
     let asked = unsafe {
