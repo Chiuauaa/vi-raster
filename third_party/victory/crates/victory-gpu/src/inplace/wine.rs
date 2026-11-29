@@ -184,7 +184,11 @@ pub(super) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !works(&host.device) {
         return None;
     }
-    match place_in(&host.device, start, len) {
+    let tried = match place_in(&host.device, start, len) {
+        Err((NOT_ONE_RUN, _)) if stitch_on() => place_stitched(&host.device, start, len),
+        other => other,
+    };
+    match tried {
         Ok(placed) => {
             super::counted(window, len);
             let n = STATS[PLACED].fetch_add(1, Ordering::Relaxed) + 1;
@@ -293,6 +297,218 @@ pub(super) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     Ok(placed)
 }
 
+/// `VICTORY_INPLACE_STITCH=1` (with [`on`]): title memory whose pages are
+/// not one run of a section ([`Cover::Scattered`], `NOT_ONE_RUN`: 470
+/// windows in run1, 2026-11-28, each a copy) is opened in place through a
+/// stitched view ([`place_stitched`]). Off by default until a run measures it.
+fn stitch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var("VICTORY_INPLACE_STITCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A piece of a stitched view: `bytes` of `section` from `offset`, all on
+/// 64 KiB lines.
+type Piece = (usize, u64, u64);
+
+/// A stitched view of ours: the title's pieces, mapped one after the other
+/// from `base` into a placeholder of ours, and the heap opened over all of
+/// it. Kept until one of its sections goes ([`section_gone`]); its views
+/// are never unmapped (a placed buffer may still hold the heap: the same
+/// rule as our views of whole sections, [`HELD`]).
+struct Stitch {
+    pieces: Vec<Piece>,
+    /// The title address it was made for: a later ask inside
+    /// `[title_at, title_at + bytes)` while the title still shows the same
+    /// pieces there takes it, at its offset.
+    title_at: usize,
+    base: usize,
+    bytes: u64,
+    heap: ID3D12Heap,
+}
+
+// SAFETY: D3D12 heaps are free-threaded; the rest is plain data.
+unsafe impl Send for Stitch {}
+
+static STITCHES: Mutex<Vec<Stitch>> = Mutex::new(Vec::new());
+
+/// Stitched views open now, their bytes, buffers placed in them, and
+/// stitched views given up (holes or pieces off the 64 KiB lines, a
+/// section not committed, the mapping refused, the title mapping other
+/// pages meanwhile).
+static STITCHED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The pieces the title's views show `[at, at + len)` (64 KiB aligned) as,
+/// consecutive pieces of one section joined; `None` if a view is missing
+/// or a piece is off the 64 KiB lines.
+fn pieces(at: usize, len: usize) -> Option<Vec<Piece>> {
+    pieces_in(&views().views, at, len)
+}
+
+fn pieces_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Option<Vec<Piece>> {
+    let end = at.checked_add(len)?;
+    let (&first, _) = views.range(..=at).next_back()?;
+    let mut out: Vec<Piece> = Vec::new();
+    let mut reached = at;
+    let mut view = first;
+    while reached < end {
+        let &(bytes, section, offset) = views.get(&view)?;
+        if view > reached || view + bytes <= reached {
+            return None;
+        }
+        let from = offset + (reached - view) as u64;
+        let n = ((view + bytes).min(end) - reached) as u64;
+        if !from.is_multiple_of(K64 as u64) || !n.is_multiple_of(K64 as u64) {
+            return None;
+        }
+        match out.last_mut() {
+            Some(last) if last.0 == section && last.1 + last.2 == from => last.2 += n,
+            _ => out.push((section, from, n)),
+        }
+        reached += n as usize;
+        view = reached;
+    }
+    Some(out)
+}
+
+/// Maps `pieces` one after the other into a new placeholder of ours: its
+/// base, or why not (and nothing is left mapped).
+///
+/// SAFETY: the caller holds the title's sections open (they are known to
+/// [`super::title_memory_section`]).
+unsafe fn map_stitched(pieces: &[Piece]) -> Result<usize, String> {
+    let bytes: u64 = pieces.iter().map(|p| p.2).sum();
+    // SAFETY (the whole function): our own placeholder and views of it.
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        let hole = mem::VirtualAlloc2(process, std::ptr::null(), bytes as usize, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
+            .cast::<u8>();
+        if hole.is_null() {
+            return Err(format!("no placeholder of {bytes} bytes: {}", std::io::Error::last_os_error()));
+        }
+        let mut at = 0usize;
+        let mut mapped: Vec<mem::MEMORY_MAPPED_VIEW_ADDRESS> = Vec::new();
+        let undo = |mapped: &[mem::MEMORY_MAPPED_VIEW_ADDRESS]| {
+            for &v in mapped {
+                mem::UnmapViewOfFile2(process, v, mem::MEM_PRESERVE_PLACEHOLDER);
+            }
+            // The placeholders left, split or not, from the hole on.
+            let mut free = 0usize;
+            while free < bytes as usize {
+                let mut info: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                if mem::VirtualQuery(hole.add(free).cast(), &mut info, size_of::<mem::MEMORY_BASIC_INFORMATION>()) == 0 || info.RegionSize == 0 {
+                    break;
+                }
+                mem::VirtualFree(hole.add(free).cast(), 0, mem::MEM_RELEASE);
+                free += info.RegionSize;
+            }
+        };
+        for (i, &(section, offset, n)) in pieces.iter().enumerate() {
+            if i + 1 < pieces.len() && mem::VirtualFree(hole.add(at).cast(), n as usize, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) == 0 {
+                let why = format!("placeholder not split: {}", std::io::Error::last_os_error());
+                undo(&mapped);
+                return Err(why);
+            }
+            let view = mem::MapViewOfFile3(section as _, process, hole.add(at).cast(), offset, n as usize, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+            if view.Value != hole.add(at).cast() {
+                let why = format!("piece {i} not mapped: {}", std::io::Error::last_os_error());
+                undo(&mapped);
+                return Err(why);
+            }
+            mapped.push(view);
+            at += n as usize;
+        }
+        Ok(hole as usize)
+    }
+}
+
+/// [`place_in`] for title memory whose pages are not one run of a section:
+/// the title's pieces mapped in its order into a placeholder of ours (a
+/// stitched view, made once for those pieces and kept) and opened as one
+/// heap, a buffer placed in it. Measured feasible on the GTX 1070 under
+/// Wine with vkd3d-proton master 71cae09: pages of two sections out of
+/// order read and written in place
+/// (`warp_a_stitched_view_of_two_sections_opens_as_one_heap`). Its views
+/// name section pages, so they stay right whatever the title maps where;
+/// when the title maps other pages at the address, the placed buffer is let
+/// go as any memory in place (`crate::watch` calls
+/// [`super::title_memory_freeing`]).
+pub(super) fn place_stitched(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    let give_up = |why: String| {
+        STITCHED[3].fetch_add(1, Ordering::Relaxed);
+        Err((NOT_ONE_RUN, why))
+    };
+    let at = start & !(K64 as u64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64 as u64);
+    let bytes = end - at;
+    crate::watch::lazy_back::materialize(at as usize, bytes as usize);
+    let Some(pieces) = pieces(at as usize, bytes as usize) else {
+        return give_up("stitched: a hole, or a piece off the 64 KiB lines".to_owned());
+    };
+    {
+        let v = views();
+        if !pieces.iter().all(|p| v.sections.iter().any(|s| s.0 == p.0 && s.2)) {
+            return give_up("stitched: a section not known or not committed".to_owned());
+        }
+    }
+    let mut stitches = STITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    // One made for a stretch around this one that still shows the same
+    // pieces (the common case: several buffers in one window), else one of
+    // exactly these pieces made for another address.
+    let around = stitches.iter().find(|st| {
+        st.title_at <= at as usize
+            && end as usize <= st.title_at + st.bytes as usize
+            && self::pieces(st.title_at, st.bytes as usize).as_ref() == Some(&st.pieces)
+    });
+    let found = around
+        .map(|st| (st.base, st.heap.clone(), at - st.title_at as u64))
+        .or_else(|| stitches.iter().find(|st| st.pieces == pieces).map(|st| (st.base, st.heap.clone(), 0)));
+    let (base, heap, within, new) = match found {
+        Some((base, heap, within)) => (base, heap, within, false),
+        None => {
+            if STATS[REGION_BYTES].load(Ordering::Relaxed) + STITCHED[1].load(Ordering::Relaxed) + bytes > most() {
+                return Err((OVER, format!("{} MB in place already, over VICTORY_INPLACE_VIEWS_MB", (STATS[REGION_BYTES].load(Ordering::Relaxed) + STITCHED[1].load(Ordering::Relaxed)) >> 20)));
+            }
+            // SAFETY: every section of the pieces is known (checked above).
+            let base = match unsafe { map_stitched(&pieces) } {
+                Ok(base) => base,
+                Err(why) => return give_up(format!("stitched: {why}")),
+            };
+            // The title may have mapped other pages there meanwhile: then
+            // the stitched view stands for nothing it shows (kept: a later
+            // ask for the same pieces finds it unopened, harmless).
+            if self::pieces(at as usize, bytes as usize).as_ref() != Some(&pieces) {
+                return give_up("stitched: the title mapped other pages meanwhile".to_owned());
+            }
+            let heap = open(device, From::Part(base, bytes as usize)).map_err(|e| (REFUSED, format!("stitched view refused by the host: {e}")))?;
+            (base, heap, 0, true)
+        }
+    };
+    let buffer = place(device, &heap, within, bytes).map_err(|e| (NO_BUFFER, format!("no buffer placed in the stitched view: {e}")))?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    let placed = Placed { buffer, heap, gpu, bias: start - at };
+    if new {
+        match check(device, &placed, base + (start - at) as usize, len) {
+            Ok(Canary::Differs) => {
+                DISABLED.store(true, Ordering::Relaxed);
+                tracing::warn!(pieces = pieces.len(), bytes, "a stitched view read other bytes than the title's (the host did not import the memory): VICTORY_INPLACE_VIEWS off for the rest of the run");
+                return Err((LOOK_DIFFERS, "the GPU read other bytes than the title's".to_owned()));
+            }
+            Ok(Canary::Same) => STATS[LOOK_SAME].fetch_add(1, Ordering::Relaxed),
+            Ok(Canary::Unknown) => STATS[LOOK_UNKNOWN].fetch_add(1, Ordering::Relaxed),
+            Err(e) => return Err((LOOK_FAILED, format!("the GPU's look at the stitched view failed: {e}"))),
+        };
+        let n = STITCHED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        STITCHED[1].fetch_add(bytes, Ordering::Relaxed);
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(start = format_args!("{start:#x}"), bytes, pieces = pieces.len(), "title memory in place through a stitched view (VICTORY_INPLACE_STITCH)");
+        }
+        stitches.push(Stitch { pieces, title_at: at as usize, base, bytes, heap: placed.heap.clone() });
+    }
+    STITCHED[2].fetch_add(1, Ordering::Relaxed);
+    Ok(placed)
+}
+
 /// The region's span of section offsets for the ask `[from, to)` (64 KiB
 /// aligned): out to [`CHUNK`] lines, not past the section's `size`.
 fn chunk(from: u64, to: u64, size: u64) -> (u64, u64) {
@@ -360,6 +576,20 @@ fn check(device: &ID3D12Device, placed: &Placed, ours: usize, len: u64) -> windo
 /// stay mapped.
 pub(super) fn section_gone(section: usize) -> bool {
     {
+        // Its stitched views: forgotten (their heaps go with the last buffer
+        // placed in them; their views stay mapped, as our views do).
+        let mut stitches = STITCHES.lock().unwrap_or_else(|e| e.into_inner());
+        stitches.retain(|st| {
+            let keep = st.pieces.iter().all(|p| p.0 != section);
+            if !keep {
+                STITCHED[0].fetch_sub(1, Ordering::Relaxed);
+                STITCHED[1].fetch_sub(st.bytes, Ordering::Relaxed);
+                STATS[VIEWS_KEPT].fetch_add(1, Ordering::Relaxed);
+            }
+            keep
+        });
+    }
+    {
         let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
         regions.retain(|r| {
             let keep = r.section != section;
@@ -389,7 +619,7 @@ pub(super) fn line() -> Option<String> {
         "view memory in place (VICTORY_INPLACE_VIEWS=1){}: {} regions of our views open ({} MB pinned), {} buffers placed in them since the start; \
          turned down: {} not one run of a section, {} section not committed, {} no view of ours, {} refused by the host, {} no buffer, \
          {} over VICTORY_INPLACE_VIEWS_MB; the GPU's look at new regions: {} same, {} nothing to tell, {} different, {} failed; \
-         {} views of ours kept after their section went",
+         {} views of ours kept after their section went{}",
         if DISABLED.load(Ordering::Relaxed) { " OFF after a difference" } else { "" },
         s[REGIONS_NOW],
         s[REGION_BYTES] >> 20,
@@ -405,6 +635,17 @@ pub(super) fn line() -> Option<String> {
         s[LOOK_DIFFERS],
         s[LOOK_FAILED],
         s[VIEWS_KEPT],
+        if stitch_on() {
+            format!(
+                "; stitched views (VICTORY_INPLACE_STITCH=1): {} open ({} MB pinned), {} buffers placed in them, {} given up",
+                STITCHED[0].load(Ordering::Relaxed),
+                STITCHED[1].load(Ordering::Relaxed) >> 20,
+                STITCHED[2].load(Ordering::Relaxed),
+                STITCHED[3].load(Ordering::Relaxed)
+            )
+        } else {
+            String::new()
+        },
     ))
 }
 
@@ -493,6 +734,124 @@ pub(super) fn self_test(device: &ID3D12Device) -> (bool, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pieces of a stretch of title memory: views cut to the stretch,
+    /// consecutive pages of one section joined, in the title's order; a
+    /// hole or a piece off the 64 KiB lines gives none.
+    #[test]
+    fn pieces_follow_the_title_views_and_join_runs_of_a_section() {
+        let k = K64;
+        let (a, b, x) = (0xa0usize, 0xb0usize, 0x10_0000_0000usize);
+        let mut views = BTreeMap::new();
+        // A 0..2, B 4..5, A 2..3, A 3..4 (this one continues the one before).
+        views.insert(x, (2 * k, a, 0u64));
+        views.insert(x + 2 * k, (k, b, 4 * k as u64));
+        views.insert(x + 3 * k, (k, a, 2 * k as u64));
+        views.insert(x + 4 * k, (k, a, 3 * k as u64));
+        let kk = k as u64;
+        assert_eq!(pieces_in(&views, x, 5 * k), Some(vec![(a, 0, 2 * kk), (b, 4 * kk, kk), (a, 2 * kk, 2 * kk)]));
+        // From inside the first view, to inside nothing past the last: a hole.
+        assert_eq!(pieces_in(&views, x + k, 2 * k), Some(vec![(a, kk, kk), (b, 4 * kk, kk)]));
+        assert_eq!(pieces_in(&views, x, 6 * k), None, "past the last view: a hole");
+        assert_eq!(pieces_in(&views, x - k, 2 * k), None, "before the first view: a hole");
+        // A view off the 64 KiB lines in its section.
+        views.insert(x + 5 * k, (k, b, 0x1000));
+        assert_eq!(pieces_in(&views, x + 4 * k, 2 * k), None, "a piece off the lines");
+    }
+
+    /// The whole stitched path: title views of two sections out of order
+    /// (as `xmem` maps physical pages: one view per page), registered as
+    /// the runtime does, are placed through a stitched view. The GPU reads
+    /// the title's bytes and its writes show in the title's views; the same
+    /// pieces asked again find the same view; a section going forgets it.
+    /// On the card under Wine (no software adapter there: `warp_or_card`).
+    #[test]
+    fn warp_scattered_title_memory_is_used_in_place_through_a_stitched_view() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp_or_card() else {
+            eprintln!("stitched path: no device; skipped");
+            return;
+        };
+        if device.cast::<ID3D12Device13>().is_err() {
+            eprintln!("stitched path: no ID3D12Device13; skipped");
+            return;
+        }
+        const K: usize = 64 << 10;
+        // The title's order: (section, page).
+        const ORDER: [(usize, usize); 4] = [(1, 2), (0, 0), (0, 1), (1, 0)];
+        // SAFETY (the whole test): the sections, placeholder and views made
+        // here.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let sections: Vec<_> = (0..2)
+                .map(|_| {
+                    let s = mem::CreateFileMappingW(
+                        windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                        std::ptr::null(),
+                        mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                        0,
+                        4 * K as u32,
+                        std::ptr::null(),
+                    );
+                    assert!(!s.is_null());
+                    crate::inplace::title_memory_section(s as usize, 4 * K as u64, true);
+                    s
+                })
+                .collect();
+            let hole = mem::VirtualAlloc2(process, std::ptr::null(), 4 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
+                .cast::<u8>();
+            assert!(!hole.is_null());
+            for page in 0..3 {
+                assert!(mem::VirtualFree(hole.add(page * K).cast(), K, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) != 0);
+            }
+            let mut views = Vec::new();
+            for (page, &(s, from)) in ORDER.iter().enumerate() {
+                let view = mem::MapViewOfFile3(sections[s], process, hole.add(page * K).cast(), (from * K) as u64, K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+                crate::inplace::title_memory_view(view.Value as usize, K, sections[s] as usize, (from * K) as u64);
+                views.push(view);
+            }
+            let base = hole as u64;
+            let (start, len) = (base + 0x80, (4 * K - 0x80) as u64);
+            assert!(matches!(place_in(&device, start, len), Err((NOT_ONE_RUN, _))), "one region cannot hold it: the case for stitching");
+            for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
+                *b = (i * 11 + 5) as u8;
+            }
+            let open_before = STITCHED[0].load(Ordering::Relaxed);
+            let placed = place_stitched(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(placed.bias, 0x80);
+            assert_eq!(STITCHED[0].load(Ordering::Relaxed), open_before + 1, "one stitched view opened");
+            let mut rig = Rig::new(&device).unwrap();
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            let want = std::slice::from_raw_parts(start as *const u8, len as usize);
+            let wrong = got.iter().zip(want).position(|(a, b)| a != b);
+            assert!(wrong.is_none(), "the GPU reads other bytes than the title's from byte {wrong:?}");
+            // A GPU write in the title's page 3 (section 1, page 0).
+            rig.store(&placed.buffer, placed.bias + (3 * K - 0x80) as u64, &[0x77; 300]).unwrap();
+            assert!(std::slice::from_raw_parts(hole.add(3 * K), 300).iter().all(|&b| b == 0x77), "the GPU's write shows in the title's view");
+            // The same pieces again: the same stitched view.
+            let second = place_stitched(&device, base, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(STITCHED[0].load(Ordering::Relaxed), open_before + 1, "an ask inside the stretch takes its stitched view");
+            assert_eq!(second.heap.as_raw(), placed.heap.as_raw());
+            drop((placed, second));
+            // A section goes: its stitched view is forgotten.
+            crate::inplace::title_memory_section_gone(sections[1] as usize);
+            assert_eq!(STITCHED[0].load(Ordering::Relaxed), open_before, "forgotten with its section");
+            assert!(STITCHES.lock().unwrap().iter().all(|st| st.pieces.iter().all(|p| p.0 != sections[1] as usize)));
+            eprintln!("stitched path: 4 title pages of 2 sections placed in place, read and written by the GPU");
+            for view in views {
+                mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER);
+            }
+            crate::inplace::views_gone(base as usize, 4 * K);
+            crate::inplace::title_memory_section_gone(sections[0] as usize);
+            for page in 0..4 {
+                mem::VirtualFree(hole.add(page * K).cast(), 0, mem::MEM_RELEASE);
+            }
+            for s in sections {
+                windows_sys::Win32::Foundation::CloseHandle(s);
+            }
+        }
+    }
 
     /// Only bytes the CPU saw unchanged and not zero tell anything.
     #[test]

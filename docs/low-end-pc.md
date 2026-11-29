@@ -458,6 +458,30 @@ optimisation plan):
   counting form, budget word 5) and logged in the frame report (`VICTORY_MESH_FIT: ... records a frame cut`). Off,
   the plan is the pass of before: no extra binding, write or read.
 
+## Zero copy across sections: stitched views (`VICTORY_INPLACE_STITCH=1`, 2026-11-28, off by default, not measured in a run)
+
+With `VICTORY_INPLACE=2` and `VICTORY_INPLACE_VIEWS=1`, run1 (2026-11-28) had only about 450 MB of title memory in
+place; 470 title windows were turned down as "not one run of a section": their 64 KiB pages come from several
+sections of the page pool, or from one section out of order, so no part of a view of ours holds them in the title's
+order, and they stayed copies (host copies of title buffers: 2.4 GB of pinned PC memory near the end of the run).
+With `VICTORY_INPLACE_STITCH=1` (only with `VICTORY_INPLACE_VIEWS=1`, only under Wine) such a window gets a stitched
+view: the title's pieces (section, offset, bytes) are mapped one after the other into a placeholder of ours
+(`VirtualAlloc2` + `MapViewOfFile3` with `MEM_REPLACE_PLACEHOLDER`) and the whole of it is opened as ONE heap
+(`OpenExistingHeapFromAddress1`). The GPU then reads and writes the title's pages themselves. It costs CPU only when a
+view is made, nothing per frame. A later ask inside the same stretch, while the title still shows the same pieces
+there, takes the same view at its offset. The GPU's look at a new view (`check`) is the same as for regions: if the
+host did not import the memory, `VICTORY_INPLACE_VIEWS` goes off for the run. Stitched views count against
+`VICTORY_INPLACE_VIEWS_MB` (2048) with the regions, are forgotten when one of their sections goes, and their own views
+stay mapped then (a placed buffer may still hold the heap), as our views of whole sections do. When the title maps
+other pages at the address, the placed buffer is let go as any memory in place.
+
+Measured: feasibility on the GTX 1070 under Wine with vkd3d-proton master 71cae09, pages of two sections out of order
+opened as one heap, read and written by the GPU (`warp_a_stitched_view_of_two_sections_opens_as_one_heap`); the whole
+path from title views of two sections (`warp_scattered_title_memory_is_used_in_place_through_a_stitched_view`); the
+pieces of a stretch (`pieces_follow_the_title_views_and_join_runs_of_a_section`). Note: the older in-place GPU tests
+use `warp()`, which asks for the software adapter; under Wine `EnumWarpAdapter` returns the card, so they skip there
+silently. The new tests take the card (`warp_or_card`) and say when they skip.
+
 ## Mesh fallback: one shared output buffer (`VICTORY_MESH_SHARED=1`, 2026-11-28, off by default, not measured)
 
 Runs A and A-fit showed about 110 host lists holding a mesh fallback buffer each (~18 MB) from their

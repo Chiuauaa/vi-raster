@@ -12139,7 +12139,7 @@ mod mesh_shared_tests {
     fn lists_share_one_buffer_and_keep_the_old_one_when_it_grows() {
         let slot: Mutex<Option<Arc<u64>>> = Mutex::new(None);
         let mut made = Vec::new();
-        let mut take = |needed: u64, made: &mut Vec<u64>| {
+        let take = |needed: u64, made: &mut Vec<u64>| {
             shared_fit(&slot, needed, |s| *s, |alloc| {
                 made.push(alloc);
                 Some(alloc)

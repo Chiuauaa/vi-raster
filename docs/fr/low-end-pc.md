@@ -404,6 +404,33 @@ mesurés (point c du plan d'optimisation) :
   change (GTX 1070 (correction du 2026-11-28 : sous Wine, DXGI n'a pas de WARP, `EnumWarpAdapter` rend l'adaptateur matériel ; la moitié « WARP » de ces tests a donc tourné elle aussi sur la GTX 1070 : une seule implémentation, pas de vérification croisée)). Fait partie de la traduction (clé du cache).
 - memwatch montre les tampons du repli sur leur propre ligne.
 
+## Zéro copie à travers les sections : vues cousues (`VICTORY_INPLACE_STITCH=1`, 2026-11-28, désactivé par défaut, pas encore mesuré en jeu)
+
+Avec `VICTORY_INPLACE=2` et `VICTORY_INPLACE_VIEWS=1`, l'essai run1 (2026-11-28) n'avait qu'environ 450 Mo de mémoire du
+titre en place ; 470 fenêtres du titre étaient refusées comme « pas une seule suite d'une section » : leurs pages de
+64 Kio viennent de plusieurs sections du pool de pages, ou d'une section dans le désordre, si bien qu'aucune partie
+d'une de nos vues ne les tient dans l'ordre du titre, et elles restaient des copies (copies hôtes des tampons du
+titre : 2,4 Go de mémoire PC épinglée vers la fin de l'essai). Avec `VICTORY_INPLACE_STITCH=1` (seulement avec
+`VICTORY_INPLACE_VIEWS=1`, seulement sous Wine), une telle fenêtre reçoit une vue cousue : les morceaux du titre
+(section, décalage, octets) sont mappés l'un après l'autre dans un espace réservé à nous (`VirtualAlloc2` +
+`MapViewOfFile3` avec `MEM_REPLACE_PLACEHOLDER`) et le tout est ouvert comme UN seul tas
+(`OpenExistingHeapFromAddress1`). Le GPU lit et écrit alors les pages du titre elles-mêmes. Le coût CPU n'est payé
+qu'à la création d'une vue, rien par image. Une demande suivante à l'intérieur du même tronçon, tant que le titre y
+montre les mêmes morceaux, reprend la même vue à son décalage. Le regard du GPU sur une nouvelle vue (`check`) est le
+même que pour les régions : si l'hôte n'a pas importé la mémoire, `VICTORY_INPLACE_VIEWS` s'éteint pour l'essai. Les
+vues cousues comptent dans `VICTORY_INPLACE_VIEWS_MB` (2048) avec les régions, sont oubliées quand une de leurs
+sections s'en va, et leurs vues restent alors mappées (un tampon placé peut encore tenir le tas), comme nos vues de
+sections entières. Quand le titre mappe d'autres pages à l'adresse, le tampon placé est lâché comme toute mémoire en
+place.
+
+Mesuré : faisabilité sur la GTX 1070 sous Wine avec vkd3d-proton master 71cae09, pages de deux sections dans le
+désordre ouvertes comme un seul tas, lues et écrites par le GPU
+(`warp_a_stitched_view_of_two_sections_opens_as_one_heap`) ; le chemin complet depuis des vues du titre sur deux
+sections (`warp_scattered_title_memory_is_used_in_place_through_a_stitched_view`) ; les morceaux d'un tronçon
+(`pieces_follow_the_title_views_and_join_runs_of_a_section`). À noter : les anciens tests GPU de la mémoire en place
+utilisent `warp()`, qui demande l'adaptateur logiciel ; sous Wine `EnumWarpAdapter` rend la carte, donc ils sont
+sautés sans un mot. Les nouveaux tests prennent la carte (`warp_or_card`) et disent quand ils sautent.
+
 ## Repli mesh : un seul tampon de sortie partagé (`VICTORY_MESH_SHARED=1`, 2026-11-28, désactivé par défaut, non mesuré)
 
 Les essais A et A-fit montraient environ 110 listes hôtes gardant chacune un tampon du repli (~18 Mo) de leur
