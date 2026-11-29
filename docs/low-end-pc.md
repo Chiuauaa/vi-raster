@@ -527,6 +527,32 @@ limit=256" and, the value being part of the translation key, found none of the r
 translations. Fix to decide (stability item, not performance): honour the variable in release builds too (it
 changes the translation key, so the first run retranslates), or drop it from the profiles and the docs.
 
+## Switching options while the game runs (`VICTORY_LIVE=<file>`, diagnostics builds, 2026-11-29, not run in game yet)
+
+A load from the HDD takes about 8 minutes, so one session should measure several settings. With
+`VICTORY_LIVE=<file>` (victory-gpu `live.rs`) the file is looked at every 2 seconds, at the end of a present; only
+lines added after the start count, each ending with a newline:
+
+- `VICTORY_<NAME>=<value>` switches an option. The switches of one look are applied together after the flights in
+  the air have landed, and logged as `live switch <NAME>=<value>: ...` with the frame (or `... refused: <why>`).
+- `mark: <text>` is logged as `live mark: <text>` with the frame (bind a keyboard shortcut that appends one).
+
+| Switchable | What changes |
+| --- | --- |
+| `VICTORY_SKIP_PIPELINES` | hashes, `@<file>` of them (e.g. the 48 of `skip-dathinel-48.txt`), or empty; per draw |
+| `VICTORY_AMBIENT`, `VICTORY_AMBIENT_AO`, `VICTORY_AMBIENT_SMOOTH` | the indirect light stand-in; per dispatch (its passes are made whatever the start value) |
+| `VICTORY_SKIP_WC_BACK` | `0` or `1`; per piece landed. Armed, the write-combining reservations are kept from the start so `1` works when switched on later. Turning `1` off leaves what was skipped stale until shaders write it again |
+| `VICTORY_MESH_FIT` | `0` or `1`; per execution. Armed, the budget's sixth word is always zeroed and sent back and both forms of the plan can be made, so a list recorded across the switch stays consistent; at the switch the shared and spare fallback buffers are let go so the new size shows at once |
+
+Fixed for the run (refused with the reason): `VICTORY_LATE_WAIT` (read outside the submission lock where a
+submission is sent or a fence waited for, and the relay, its stage and `VICTORY_INPLACE`'s level are fixed from it
+at the start: a switch between those reads could leave flights nobody settles), `VICTORY_RELAY`, `VICTORY_INPLACE`,
+`VICTORY_LAZY_BACK` (runtime hooks put in at the start), `VICTORY_MESH_SHARED` (lists bake the buffer),
+`VICTORY_SKIP_WC_BACK=2` (asked once per copy and kept), and every option keyed in the shader cache, worker pools
+and budgets. Lists the title is recording at the switch may hold draws of both settings; each switchable option is
+decided per draw, dispatch or landed piece, so either way is consistent. Cost when not armed: none (the module is
+not in release builds); armed, a lock read per draw for the skip list and a file read every 2 s.
+
 ## What to measure first (diagnostics build)
 
 1. Exceptions from console-only instructions: the log line `a console CPU instruction this CPU lacks` and the

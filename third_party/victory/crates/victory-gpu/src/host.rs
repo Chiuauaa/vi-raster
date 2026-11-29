@@ -1905,8 +1905,50 @@ const MESH_FIT_FLOOR: u32 = 256;
 /// by the largest group count seen ([`mesh_fit`]; `VICTORY_MESH_FIT=1`; off
 /// by default until measured: the whole cap, as before).
 pub(crate) fn mesh_fit_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(value) = crate::live::value("VICTORY_MESH_FIT") {
+        return value.trim() == "1";
+    }
+    mesh_fit_started()
+}
+
+/// [`mesh_fit_on`] as the run began.
+fn mesh_fit_started() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_FIT").is_some_and(|v| v == "1"))
+}
+
+/// Whether the budget's sixth word (records the plan's room cut, only
+/// written by the counting form of the plan) is zeroed, sent back and read:
+/// with [`mesh_fit_on`], and always while the control file is armed
+/// (`crate::live`), so that a list recorded across a switch, or a plan of
+/// either form in any list, finds the word there and zeroed.
+pub(crate) fn mesh_fit_words() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::live::armed() {
+        return true;
+    }
+    mesh_fit_on()
+}
+
+/// After `VICTORY_MESH_FIT` switched (`crate::live`, nothing in the air):
+/// the shared fallback buffers and the spare ones are let go, so the next
+/// executions take buffers of the new size at once instead of after the
+/// lists recycle (lists that baked a shared one keep it until their reset).
+/// The bytes let go.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn mesh_fit_switched() -> u64 {
+    let mut bytes = 0;
+    for slot in &MESH_SHARED {
+        if let Some(shared) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            bytes += shared.size;
+        }
+    }
+    let mut spare = MESH_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    bytes += spare.bytes;
+    spare.kept.clear();
+    spare.bytes = 0;
+    bytes
 }
 
 /// The groups an indirect mesh execution through the fallback whose output
@@ -3673,6 +3715,12 @@ pub(crate) fn settle_now(why: usize) {
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
+}
+/// [`settle_now`] before the control file switches options (`crate::live`):
+/// nothing sent ahead runs on the old settings past it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn settle_for_live() {
+    settle_now(WHY_RUN);
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
@@ -7830,7 +7878,7 @@ impl HostList {
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
                 // The cut records' word only with VICTORY_MESH_FIT (only
                 // then does the plan's pass write it).
-                let fit = mesh_fit_on();
+                let fit = mesh_fit_words();
                 if fit {
                     let cut = words.add(crate::indirect::mesh_plan::CUT_AT as usize / 4).read_volatile();
                     MESH_FIT_CUT.fetch_add(u64::from(cut), Ordering::Relaxed);
@@ -7883,7 +7931,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            let n = if mesh_fit_on() { zeros.len() } else { zeros.len() - 1 };
+            let n = if mesh_fit_words() { zeros.len() } else { zeros.len() - 1 };
             list2.WriteBufferImmediate(n as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -7913,7 +7961,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, if mesh_fit_on() { 20 } else { 16 });
+            self.list.CopyBufferRegion(mapped, 4, card, 4, if mesh_fit_words() { 20 } else { 16 });
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,

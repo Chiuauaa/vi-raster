@@ -49,8 +49,49 @@ const WRITE_COMBINE: u32 = 0x400;
 /// `VICTORY_SKIP_WC_BACK`: 0 off, 1 the fetch skipped, 2 also nothing
 /// deferred for large copies ([`skip_whole`]).
 fn mode() -> u8 {
+    #[cfg(feature = "diagnostics")]
+    {
+        let live = LIVE_MODE.load(Ordering::Relaxed);
+        if live != NOT_SET {
+            return live;
+        }
+    }
+    started_mode()
+}
+
+/// [`mode`] as the run began.
+fn started_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| parse_mode(std::env::var("VICTORY_SKIP_WC_BACK").ok().as_deref()))
+}
+
+/// The mode the control file set while the title runs (`crate::live`), or
+/// [`NOT_SET`].
+#[cfg(feature = "diagnostics")]
+static LIVE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(NOT_SET);
+#[cfg(feature = "diagnostics")]
+const NOT_SET: u8 = u8::MAX;
+
+/// Switches between `0` and `1` while the title runs (`crate::live`, with
+/// no flight in the air): the old mode and the new. `2` is not switched
+/// either way: whether a copy keeps its writes is asked once per copy and
+/// kept (`Shadow::gpu_writes`). Turning `1` off fetches what shaders write
+/// from then on; what was left on the card before stays stale in title
+/// memory until shaders write it again. The reservations are known because
+/// [`title_memory_reserved`] keeps them whenever the control file is armed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn switch_live(value: &str) -> Result<(u8, u8), String> {
+    let was = mode();
+    let will = match value.trim() {
+        "0" => 0,
+        "1" => 1,
+        other => return Err(format!("{other:?}: only 0 and 1 switch while the title runs")),
+    };
+    if was == 2 {
+        return Err("the run began with 2, which is not switched".to_owned());
+    }
+    LIVE_MODE.store(will, Ordering::Relaxed);
+    Ok((was, will))
 }
 
 /// [`mode`] of the switch's value: `1` and `2`, anything else off.
@@ -105,23 +146,34 @@ pub(crate) fn skip_whole(at: usize, len: usize) -> bool {
 static WHOLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = mode() != 0;
-        if on {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let on = mode() != 0;
+    if on {
+        SAID.call_once(|| {
             tracing::warn!(
                 "VICTORY_SKIP_WC_BACK=1: shader writes to write-combining title memory are NOT copied back (experiment)"
             );
-        }
-        on
-    })
+        });
+    }
+    on
+}
+
+/// Whether the reservations are kept: with the switch on, or with the
+/// control file armed (it may turn the switch on later).
+fn keeps_reservations() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::live::armed() {
+        return true;
+    }
+    on()
 }
 
 /// The runtime reserved `[at, at + len)` for the title (`XMemVirtualAlloc`
 /// at an address of its choice), with the title's own `protect` (before
-/// the runtime cleans it of console bits). Kept only with the experiment on.
+/// the runtime cleans it of console bits). Kept only with the experiment on
+/// or the control file armed ([`keeps_reservations`]).
 pub fn title_memory_reserved(at: usize, len: usize, protect: u32) {
-    if !on() || at == 0 || len == 0 {
+    if !keeps_reservations() || at == 0 || len == 0 {
         return;
     }
     RESERVATIONS

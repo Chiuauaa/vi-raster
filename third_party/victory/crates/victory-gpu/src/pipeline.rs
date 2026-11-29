@@ -673,20 +673,55 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// The hashes `VICTORY_SKIP_PIPELINES` names: read from the environment at
+/// first use, replaced while the title runs by the control file
+/// (`crate::live`, [`set_skipped`]).
 #[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+fn skip_hashes() -> &'static std::sync::RwLock<Vec<String>> {
+    static HASHES: OnceLock<std::sync::RwLock<Vec<String>>> = OnceLock::new();
+    HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
+        std::sync::RwLock::new(parse_skip_hashes(&value))
+    })
+}
+
+/// The hashes of a `VICTORY_SKIP_PIPELINES` value: the hashes themselves,
+/// or `@<file>` for a file of them (commas, spaces or one a line; `#` starts
+/// a comment). `Err` names what could not be read.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn skip_value(value: &str) -> Result<Vec<String>, String> {
+    let value = value.trim();
+    let text = match value.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path.trim()).map_err(|e| format!("{path}: {e}"))?,
+        None => value.to_owned(),
+    };
+    let joined: Vec<&str> = text
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .flat_map(|line| line.split([',', ' ', '\t']))
+        .collect();
+    Ok(parse_skip_hashes(&joined.join(",")))
+}
+
+/// Replaces the hashes skipped (`crate::live`): the old count and the new.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn set_skipped(hashes: Vec<String>) -> (usize, usize) {
+    let mut now = skip_hashes().write().unwrap_or_else(|e| e.into_inner());
+    let was = now.len();
+    *now = hashes;
+    (was, now.len())
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader(p: &Pipeline) -> Option<String> {
+    let hashes = skip_hashes().read().unwrap_or_else(|e| e.into_inner());
     if hashes.is_empty() {
         return None;
     }
     p.shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+        .map(|shader| shader.hash.clone())
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -993,6 +1028,19 @@ mod tests {
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
         );
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn skip_value_reads_hashes_or_a_file_of_them() {
+        assert_eq!(super::skip_value("0123456789abcdef").unwrap(), ["0123456789abcdef"]);
+        assert!(super::skip_value("").unwrap().is_empty());
+        let path = std::env::temp_dir().join(format!("victory-skip-{}.txt", std::process::id()));
+        std::fs::write(&path, "# the 48\n0123456789ABCDEF 0011223344556677\n\taabbccddeeff0011, # end\n").unwrap();
+        let read = super::skip_value(&format!("@{}", path.display()));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read.unwrap(), ["0123456789abcdef", "0011223344556677", "aabbccddeeff0011"]);
+        assert!(super::skip_value("@/no/such/file").is_err());
     }
 
     use super::*;

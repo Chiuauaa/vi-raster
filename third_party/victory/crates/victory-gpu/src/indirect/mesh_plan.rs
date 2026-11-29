@@ -149,10 +149,12 @@ pub(crate) fn source(fit: bool) -> String {
 
 /// The plan's pipeline (the counting form with `VICTORY_MESH_FIT`), made on
 /// first use.
-fn pass() -> Option<&'static Clamp> {
-    static PASS: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    PASS.get_or_init(|| {
-        let src = source(crate::host::mesh_fit_on());
+fn pass(fit: bool) -> Option<&'static Clamp> {
+    // Each form made on its first use: with the control file
+    // (`crate::live`) `VICTORY_MESH_FIT` may switch while the title runs.
+    static PASS: [std::sync::OnceLock<Option<Clamp>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    PASS[usize::from(fit)].get_or_init(|| {
+        let src = source(fit);
         let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| compile(&h.device, &src, "mesh plan"));
         match made {
             Ok(c) => Some(c),
@@ -180,11 +182,13 @@ pub(crate) fn record(
     plan: &ID3D12Resource,
     spec: Spec,
 ) -> bool {
-    let Some(c) = pass() else {
+    // Asked once: the form and its budget view go together.
+    let fit = crate::host::mesh_fit_on();
+    let Some(c) = pass(fit) else {
         return false;
     };
     // (The list's budget is in use already: the clamp ran before.)
-    let budget = if crate::host::mesh_fit_on() {
+    let budget = if fit {
         let Some(b) = list.budget() else {
             return false;
         };

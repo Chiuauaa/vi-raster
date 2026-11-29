@@ -102,11 +102,20 @@ fn parse(set: &str) -> Set {
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| match parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()) {
+    // (Diagnostics: the control file's value, once it gave one, `crate::live`.)
+    #[cfg(feature = "diagnostics")]
+    if let Some(value) = crate::live::value("VICTORY_AMBIENT") {
+        return set_of(&value);
+    }
+    *SET.get_or_init(|| set_of(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+}
+
+fn set_of(value: &str) -> Set {
+    match parse(value) {
         // With the band asked for and no share, the band's level.
         Set::Off => rt_band().map_or(Set::Off, |b| Set::Estimate(b.level)),
         set => set,
-    })
+    }
 }
 
 /// With ray tracing (`VICTORY_AMBIENT_RT=<least>,<most>[,<level>]`; unset:
@@ -283,6 +292,10 @@ fn parse_occlusion(set: Option<&str>) -> Occlusion {
 
 fn occlusion() -> Occlusion {
     static SET: OnceLock<Occlusion> = OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    if let Some(value) = crate::live::value("VICTORY_AMBIENT_AO") {
+        return parse_occlusion(Some(&value));
+    }
     *SET.get_or_init(|| {
         let set = parse_occlusion(std::env::var("VICTORY_AMBIENT_AO").ok().as_deref());
         tracing::info!(strength = set.strength, reach = set.reach, "the stand-in's occlusion (VICTORY_AMBIENT_AO)");
@@ -334,6 +347,10 @@ fn parse_smooth(set: Option<&str>) -> Option<Smooth> {
 
 fn smooth() -> Option<Smooth> {
     static SET: OnceLock<Option<Smooth>> = OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    if let Some(value) = crate::live::value("VICTORY_AMBIENT_SMOOTH") {
+        return parse_smooth(Some(&value));
+    }
     *SET.get_or_init(|| {
         let set = parse_smooth(std::env::var("VICTORY_AMBIENT_SMOOTH").ok().as_deref());
         tracing::info!(?set, "the stand-in's cells keep their own means (VICTORY_AMBIENT_SMOOTH)");

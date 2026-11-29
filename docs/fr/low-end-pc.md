@@ -467,6 +467,34 @@ et chaque exécution écrit ce qu'elle lit. Une liste qui a besoin de plus fait 
 qui avaient l'ancien le gardent jusqu'à leur remise à zéro. Tests : la logique de partage et de durée de vie
 (`mesh_shared_tests`). Attendu : les ~2 Go du repli deviennent quelques dizaines de Mo. À mesurer.
 
+## Changer des réglages pendant que le jeu tourne (`VICTORY_LIVE=<fichier>`, builds de diagnostic, 2026-11-29, pas encore lancé en jeu)
+
+Un chargement depuis le disque dur prend environ 8 minutes, donc une session doit mesurer plusieurs réglages. Avec
+`VICTORY_LIVE=<fichier>` (victory-gpu `live.rs`), le fichier est lu toutes les 2 secondes, à la fin d'une
+présentation ; seules les lignes ajoutées après le démarrage comptent, chacune terminée par un saut de ligne :
+
+- `VICTORY_<NOM>=<valeur>` change un réglage. Les changements d'une même lecture sont appliqués ensemble après
+  l'atterrissage des vols en l'air, et notés `live switch <NOM>=<valeur>: ...` avec l'image (ou `... refused: <raison>`).
+- `mark: <texte>` est noté `live mark: <texte>` avec l'image (associez un raccourci clavier qui en ajoute une).
+
+| Changeable | Ce qui change |
+| --- | --- |
+| `VICTORY_SKIP_PIPELINES` | des hachages, `@<fichier>` qui les contient (par ex. les 48 de `skip-dathinel-48.txt`), ou vide ; par dessin |
+| `VICTORY_AMBIENT`, `VICTORY_AMBIENT_AO`, `VICTORY_AMBIENT_SMOOTH` | le substitut de lumière indirecte ; par dispatch (ses passes sont créées quelle que soit la valeur de départ) |
+| `VICTORY_SKIP_WC_BACK` | `0` ou `1` ; par morceau atterri. Armé, les réservations write-combining sont gardées dès le départ, donc `1` fonctionne s'il est allumé plus tard. Couper `1` laisse périmé ce qui a été sauté jusqu'à ce que les shaders le réécrivent |
+| `VICTORY_MESH_FIT` | `0` ou `1` ; par exécution. Armé, le sixième mot du budget est toujours remis à zéro et renvoyé, et les deux formes du plan peuvent être créées, donc une liste enregistrée à cheval sur le changement reste cohérente ; au changement, les tampons partagés et de réserve du repli sont libérés pour que la nouvelle taille se voie tout de suite |
+
+Fixés pour le run (refusés avec la raison) : `VICTORY_LATE_WAIT` (lu hors du verrou de soumission là où une
+soumission part ou une barrière est attendue, et le relais, son étape et le niveau de `VICTORY_INPLACE` en sont
+fixés au départ : un changement entre ces lectures pourrait laisser des vols que personne ne règle),
+`VICTORY_RELAY`, `VICTORY_INPLACE`, `VICTORY_LAZY_BACK` (crochets posés au départ), `VICTORY_MESH_SHARED` (les
+listes figent le tampon), `VICTORY_SKIP_WC_BACK=2` (demandé une fois par copie et gardé), et tout réglage qui entre
+dans la clé du cache des shaders, les pools de workers et les budgets. Les listes que le titre enregistre au moment
+du changement peuvent contenir des dessins des deux réglages ; chaque réglage changeable est décidé par dessin,
+dispatch ou morceau atterri, donc les deux cas restent cohérents. Coût sans armement : aucun (le module n'est pas
+dans les builds release) ; armé, une lecture de verrou par dessin pour la liste à sauter et une lecture de fichier
+toutes les 2 s.
+
 ## À mesurer d'abord (build diagnostics)
 
 1. Exceptions des instructions propres à la console : la ligne `a console CPU instruction this CPU lacks` et les
