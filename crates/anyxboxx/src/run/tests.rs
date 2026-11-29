@@ -464,28 +464,27 @@ fn linux_nvidia_profile_shows_the_card_as_nvidia_and_sets_the_proton_values() {
 }
 
 #[test]
-fn linux_nvidia_leaves_zero_copy_off_and_turns_late_wait_stage_2_on() {
-    for (key, _) in LINUX_NVIDIA_ZERO_COPY {
-        assert!(
-            LINUX_NVIDIA.iter().all(|(k, _)| k != key),
-            "{key} stays off in the profile until measured"
-        );
+fn linux_nvidia_turns_zero_copy_and_late_wait_stage_2_on() {
+    for pair in LINUX_NVIDIA_ZERO_COPY {
+        assert!(LINUX_NVIDIA.contains(pair), "{pair:?} is in the profile");
     }
-    // Late wait stage 2 (measured, runs Z/L2); victory-gpu then takes VICTORY_INPLACE=2 as 1.
+    // Late wait stage 2 (measured, runs Z/L2): zero copy stays at level 1, which meets it.
     assert!(LINUX_NVIDIA.contains(&("VICTORY_LATE_WAIT", "2")));
     assert!(
         LINUX_AMD.contains(&("VICTORY_LATE_WAIT", "0")),
         "RADV lost the device with late wait"
     );
     let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-nvidia"]));
-    assert_eq!(value(&env, "VICTORY_INPLACE"), None);
-    assert_eq!(value(&env, "VICTORY_INPLACE_VIEWS"), None);
+    assert_eq!(value(&env, "VICTORY_INPLACE"), Some(OsString::from("1")));
+    assert_eq!(value(&env, "VICTORY_INPLACE_VIEWS"), Some(OsString::from("1")));
+    let off = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-amd"]));
+    assert_eq!(value(&off, "VICTORY_INPLACE"), None, "other profiles keep VIctory's default");
 }
 
 #[test]
 fn linux_nvidia_carries_the_m1lk_ports_it_measured() {
-    // Ported from 3cvil/M1LK (measured there on Windows): write-combining copy-back skipped, watchdog disarmed.
-    assert!(LINUX_NVIDIA.contains(&("VICTORY_SKIP_WC_BACK", "1")));
+    // Ported from 3cvil/M1LK: watchdog disarmed; the write-combining copy-back skip is set back to 0 (white world).
+    assert!(LINUX_NVIDIA.contains(&("VICTORY_SKIP_WC_BACK", "0")));
     assert!(LINUX_NVIDIA.contains(&("VICTORY_NO_WATCHDOG", "1")));
     let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-amd"]));
     assert_eq!(

@@ -140,13 +140,16 @@ VICTORY_AMBIENT = "0.8"
 # Occlusion over the stand-in and per-cell smoothing (GPU only, +0.22 ms at 720p on a GTX 1070).
 VICTORY_AMBIENT_AO = "1,1.5"
 VICTORY_AMBIENT_SMOOTH = "150,1.5"
-# From 3cvil/M1LK, measured there on an RTX 4060 Laptop 8 GB / 16 GB under Windows, not on Linux: shader writes to
-# write-combining title memory are not fetched back (copy-back 170 -> 28 ms a frame, 2.8 -> 3.6 fps, M1LK test 5).
-VICTORY_SKIP_WC_BACK = "1"
+# From 3cvil/M1LK as 1; 0 here: skipping the write-combining copy-back turned the world white on a GTX 1070 under
+# Linux (Run A with 0: no white screen in 16 minutes).
+VICTORY_SKIP_WC_BACK = "0"
 # The title's watchdog no longer ends the run on a ~30 s stall (byte-checked patches; on by default in M1LK).
 VICTORY_NO_WATCHDOG = "1"
-# Zero-copy title memory (docs/low-end-pc.md), off until measured in the game; to try it, use the overrides
-# VICTORY_INPLACE=2 and VICTORY_INPLACE_VIEWS=1 (they are not profile values: the CLI test compares this table).
+# Zero-copy title memory (docs/low-end-pc.md), measured in Run Z (GTX 1070 / i3-8100, 14 min, no crash). Level 1:
+# level 2 does not meet late wait stage 2. VICTORY_INPLACE=0 in the advanced panel turns it off.
+VICTORY_INPLACE = "1"
+VICTORY_INPLACE_VIEWS = "1"
+VICTORY_INPLACE_STITCH = "1"
 
 # ---------------------------------------------------------------------------------------------
 # Fallbacks: VIctory's own defaults (empty set), nothing measured with these hosts.

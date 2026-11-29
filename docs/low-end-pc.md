@@ -25,7 +25,7 @@ threads. Everything below cuts the layer's share; whether the title fits is meas
 | SSE4a `extrq`/`insertq` immediate forms and `rdpid r8..r15` replaced at their first fault by a jump to a stub doing the same with Intel instructions (`VICTORY_PATCH_SSE4A=0`, `VICTORY_PATCH_RDPID=0` to emulate each time) | `third_party/victory/crates/victory-loader/src/console_stubs.rs` | stubs run on the CPU against the reference for 6,000 random fields each, all registers and flags checked; a test of the first-fault patch |
 | `rdpru` replaced by `rdtsc; nop` at its first fault (`VICTORY_PATCH_RDPRU=0` to emulate each time) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test running the patched code |
 | Console-only instruction decoder rewritten from the Intel and AMD encodings (XCL's GPL-2.0-only copy removed); fixes a `clzero` loop taken from a `cmp` without rax, and loops behind segment prefixes | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 unit tests; same answers as the old decoder on 3 million generated inputs apart from those two fixes |
-| Zero-copy title memory under Wine/vkd3d-proton, opt-in: the page pool's views opened in place through a view of ours (`VICTORY_INPLACE_VIEWS=1`, with `VICTORY_INPLACE=1` or `2`); off in every profile | `third_party/victory/crates/victory-gpu/src/inplace/wine.rs`, `inplace.rs`; `LINUX_NVIDIA_ZERO_COPY` in `crates/anyxboxx/src/run/settings.rs` | unit tests (verdict, chunk lines) and WARP tests (written, not yet compiled); not measured in the game |
+| Zero-copy title memory under Wine/vkd3d-proton, opt-in: the page pool's views opened in place through a view of ours (`VICTORY_INPLACE_VIEWS=1`, with `VICTORY_INPLACE=1` or `2`); on in `linux-nvidia` since 2026-11-29 (level 1 + views + stitch) | `third_party/victory/crates/victory-gpu/src/inplace/wine.rs`, `inplace.rs`; `LINUX_NVIDIA_ZERO_COPY` in `crates/anyxboxx/src/run/settings.rs` | unit tests (verdict, chunk lines) and WARP tests (written, not yet compiled); not measured in the game |
 | From [M1LK](https://github.com/3cvil/M1LK): write-combining copy-back skipped (`VICTORY_SKIP_WC_BACK=1`), the title's watchdog disarmed (`VICTORY_NO_WATCHDOG=1`), both in the `linux-nvidia` profile only; clear rectangles sent in batches of 16 (every GPU, same result) | `third_party/victory/crates/victory-gpu/src/wc_back.rs`, `host.rs`, `list.rs`; `victory-hle/src/modules/xmem.rs`; `victory-loader/src/watchdog.rs`; `apps/victory/src/run.rs` | unit tests (written, not yet compiled); measured by M1LK on Windows (below), not on Linux |
 | From [VIctory-Tux](https://github.com/itzwayago/VIctory-Tux): renderer port 2's Wine copy hooks (`VICTORY_PORT_DESCRIPTORS=1`), slot bias (`VICTORY_SLOT_BIAS=1`), named-only tables (`VICTORY_TABLE_NAMED_ONLY=1`), `VICTORY_HEAP_ROUND`, async texture read-backs (`VICTORY_TEXBACK_ASYNC=1`), selective mip drop (`VICTORY_TEXTURE_MIP_DROP=1`), `VICTORY_SKIP_WC_BACK=2`, dynamic mesh counts also in the mesh fallback (`VICTORY_MESH_DYN_COUNTS=1`), `VICTORY_SKIP_RT=1`; all off by default, the first three with `VICTORY_WAIT_RESIDENT=0` and 256 KiB card buffers in `linux-nvidia` | `third_party/victory/crates/victory-gpu/src/port_descriptors.rs`, `texback.rs`, `resource.rs`, `wc_back.rs`, `shadow.rs`, `pipeline/make.rs`; `victory-hle/src/modules/kernel.rs`; `victory-shader/src/emit/lower.rs`, `shader.rs`, `mod.rs`; `victory-gpu/src/descriptor/host.rs`, `draw.rs`, `pipeline.rs` | unit tests and a WARP/GPU test (written, not yet compiled); measured by VIctory-Tux on an RTX 2060 SUPER under Proton (below), not here |
 
@@ -236,7 +236,7 @@ ours keep the `VICTORY_*` names.
 
 | Switch | What it does | M1LK's measurement | Here |
 | --- | --- | --- | --- |
-| `VICTORY_SKIP_WC_BACK=1` | What shaders wrote to a card copy of memory the title reserved write-combining (it hardly reads it back) is not fetched into title memory; ranges not wholly inside one such reservation are fetched as before. Stale bytes are possible where the CPU writes part of a piece the card wrote. | test 5: copy-back 170 → 28 ms a frame, median 2.8 → 3.6 fps; kept in every later run | ported; on in `linux-nvidia` (`--override VICTORY_SKIP_WC_BACK=0` turns it off) |
+| `VICTORY_SKIP_WC_BACK=1` | What shaders wrote to a card copy of memory the title reserved write-combining (it hardly reads it back) is not fetched into title memory; ranges not wholly inside one such reservation are fetched as before. Stale bytes are possible where the CPU writes part of a piece the card wrote. | test 5: copy-back 170 → 28 ms a frame, median 2.8 → 3.6 fps; kept in every later run | ported; `linux-nvidia` set it to 1 until 2026-11-29, now 0: it turned the world white on a GTX 1070 under Linux |
 | `VICTORY_NO_WATCHDOG=1` | Two byte-checked patches (build 1.0.2.1; left alone, said so, if the bytes differ) stop the title's watchdog from ending the run when its main thread stalls about 30 s. | on by default in M1LK's launcher; its 20-minute runs had it. A third patch (stopping the watchdog thread) was reverted there: the title never rendered | ported; on in `linux-nvidia` |
 | clear batches of 16 | Render-target and depth clears with many rectangles are split into calls of 16: NVIDIA's Windows driver aborts the process at 64 or more | test 8 (with the format fix below): no more device removal | ported, every GPU (same result) |
 | `M1LK_LOWCOMMIT_BACKOFF=1` | Texture uploads deferred and look-ahead staging capped when commit is low | test 38: 4.7 vs 4.5 fps walking, peak RAM -0.4 GB, within noise | not ported: our base already does it, on by default (`victory-gpu/src/residency.rs`: `admit_texture_pass`, `allocation_error`, `prefetch_limit`) |
@@ -552,6 +552,22 @@ at the start: a switch between those reads could leave flights nobody settles), 
 and budgets. Lists the title is recording at the switch may hold draws of both settings; each switchable option is
 decided per draw, dispatch or landed piece, so either way is consistent. Cost when not armed: none (the module is
 not in release builds); armed, a lock read per draw for the skip list and a file read every 2 s.
+
+## Profile and copy-back changes (2026-11-29)
+
+- Root constant views of bytes a shader wrote (`VICTORY_PLACE_CONSTANTS`, on; `0` = the old CPU fill). A root CBV
+  whose host-copy address is not 256-byte aligned was filled from title memory on the CPU at submission; when a shader
+  earlier in the queue wrote those bytes, the submitting thread waited for the flights to land. Run M (GTX 1070, late
+  wait 2, diagnostics blame lines): 150-180 ms a frame for one 208-byte root view, 40-50 ms for a 400-byte one. The
+  list now copies the bytes on the card at the draw's place (as for textures, `place_source`). Test on the 1070;
+  not yet measured in the game.
+- `linux-nvidia` turns zero copy on: `VICTORY_INPLACE=1`, `VICTORY_INPLACE_VIEWS=1`, `VICTORY_INPLACE_STITCH=1`
+  (Run Z: 14 minutes in the world, no crash, pinned driver memory 4.5 -> 3.3 GB). Level 1, not 2: title buffers in
+  place do not meet late wait stage 2. `--override VICTORY_INPLACE=0` turns it off.
+- `linux-nvidia` sets `VICTORY_SKIP_WC_BACK=0` (was 1): skipping the write-combining copy-back made the world white a
+  few seconds in; Run A with 0 kept drawing for 16 minutes.
+- The overlay's hardware block says which path the card takes: mesh native or the compute fallback, barycentrics
+  native or emulated.
 
 ## What to measure first (diagnostics build)
 

@@ -194,26 +194,29 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
     // estimate (no flicker as the view turns): GPU only, +0.22 ms at 1280x720 measured on a GTX 1070.
     ("VICTORY_AMBIENT_AO", "1,1.5"),
     ("VICTORY_AMBIENT_SMOOTH", "150,1.5"),
-    // Ported from 3cvil/M1LK, measured by M1LK on an RTX 4060 Laptop 8 GB / i5-12500H / 16 GB under Windows, NOT
-    // on Linux: what shaders write to write-combining title memory is not fetched back (copy-back 170 -> 28 ms a
-    // frame, median 2.8 -> 3.6 fps, M1LK test 5; victory-gpu `wc_back`). Stale bytes are possible where the CPU
-    // writes part of such a piece; `--override VICTORY_SKIP_WC_BACK=0` turns it off.
-    ("VICTORY_SKIP_WC_BACK", "1"),
+    // Ported from 3cvil/M1LK as 1 (write-combining copy-back skipped, measured there on Windows), now 0: on Linux
+    // with a GTX 1070 it turned the world white a few seconds in (2026-11-28 01:04 run); Run A with 0 kept 2.1-5.6k
+    // draws a frame for 16 minutes with no white screen. `--override VICTORY_SKIP_WC_BACK=1` brings it back.
+    ("VICTORY_SKIP_WC_BACK", "0"),
     // The title's watchdog ends the run when a heavy frame stalls its main thread for about 30 s (paging on 16 GB,
     // 4 cores): two byte-checked patches disarm it (victory-loader `watchdog`). On by default in M1LK's launcher,
     // in all its 20-minute runs (Windows); not measured on Linux.
     ("VICTORY_NO_WATCHDOG", "1"),
-    // Zero-copy title memory (LINUX_NVIDIA_ZERO_COPY) stays off here until it is measured in the game.
+    // Zero-copy title memory (LINUX_NVIDIA_ZERO_COPY, same values): measured in Run Z (GTX 1070 / i3-8100, 14 min
+    // in the world, no crash; regions in place 230 -> 407, /dev/nvidiactl pinned memory 4.5 -> 3.3 GB).
+    ("VICTORY_INPLACE", "1"),
+    ("VICTORY_INPLACE_VIEWS", "1"),
+    ("VICTORY_INPLACE_STITCH", "1"),
 ];
 
-/// Zero-copy title memory for `linux-nvidia`, NOT applied by the profile (untested in the game): the GPU reads and
-/// writes title memory in place through vkd3d-proton's `OpenExistingHeapFromAddress1` instead of host copies.
-/// `VICTORY_INPLACE=2`: windows and title buffers in private memory; `VICTORY_INPLACE_VIEWS=1`: also the page pool's
-/// views, through a view of ours (Wine only; victory-gpu `inplace/wine.rs`). Title buffers (`2`) need `VICTORY_LATE_WAIT=0`: the
-/// profile sets 2, so victory-gpu takes `VICTORY_INPLACE=2` as 1 unless `VICTORY_INPLACE_LATE_OK=1`.
-/// Turn it on with `--override VICTORY_INPLACE=2 --override VICTORY_INPLACE_VIEWS=1`
-/// (docs/low-end-pc.md).
-pub const LINUX_NVIDIA_ZERO_COPY: &[(&str, &str)] = &[("VICTORY_INPLACE", "2"), ("VICTORY_INPLACE_VIEWS", "1")];
+/// Zero-copy title memory, part of `linux-nvidia`: the GPU reads and writes title memory in place through
+/// vkd3d-proton's `OpenExistingHeapFromAddress1` instead of host copies. `VICTORY_INPLACE=1`: windows of title memory
+/// outside buffers; `VICTORY_INPLACE_VIEWS=1`: also the page pool's views, through a view of ours (Wine only;
+/// victory-gpu `inplace/wine.rs`); `VICTORY_INPLACE_STITCH=1`: views over pages of several sections. Level 2 (title
+/// buffers too) does not meet the profile's `VICTORY_LATE_WAIT=2`, so the profile asks for 1. `--override
+/// VICTORY_INPLACE=0` turns it off (docs/low-end-pc.md).
+pub const LINUX_NVIDIA_ZERO_COPY: &[(&str, &str)] =
+    &[("VICTORY_INPLACE", "1"), ("VICTORY_INPLACE_VIEWS", "1"), ("VICTORY_INPLACE_STITCH", "1")];
 
 /// Picture first (`--quality`): applied after the tuned set, before `--override`.
 pub const QUALITY: &[(&str, &str)] = &[

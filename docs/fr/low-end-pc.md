@@ -27,7 +27,7 @@ si le titre tient.
 | Formes immédiates `extrq`/`insertq` SSE4a et `rdpid r8..r15` remplacées à leur première faute par un saut vers un stub qui fait la même chose avec des instructions Intel (`VICTORY_PATCH_SSE4A=0`, `VICTORY_PATCH_RDPID=0` pour émuler à chaque fois) | `third_party/victory/crates/victory-loader/src/console_stubs.rs` | stubs exécutés sur le processeur contre la référence sur 6 000 champs aléatoires chacun, tous les registres et drapeaux vérifiés ; un test du patch à la première faute |
 | `rdpru` remplacé par `rdtsc; nop` à sa première faute (`VICTORY_PATCH_RDPRU=0` pour émuler à chaque fois) | `third_party/victory/crates/victory-loader/src/console_insn.rs` | test qui exécute le code patché |
 | Décodeur des instructions console réécrit d'après les encodages Intel et AMD (copie GPL-2.0 de XCL retirée) ; corrige une boucle `clzero` reconnue sur un `cmp` sans rax, et les boucles derrière un préfixe de segment | `third_party/victory/crates/victory-loader/src/console_decode.rs` | 10 tests unitaires ; mêmes réponses que l'ancien décodeur sur 3 millions d'entrées générées, hors ces deux corrections |
-| Mémoire du titre sans copie sous Wine/vkd3d-proton, sur demande : les vues du pool de pages ouvertes en place à travers une vue à nous (`VICTORY_INPLACE_VIEWS=1`, avec `VICTORY_INPLACE=1` ou `2`) ; désactivé dans tous les profils | `third_party/victory/crates/victory-gpu/src/inplace/wine.rs`, `inplace.rs` ; `LINUX_NVIDIA_ZERO_COPY` dans `crates/anyxboxx/src/run/settings.rs` | tests unitaires (verdict, lignes de découpe) et tests WARP (écrits, pas encore compilés) ; pas mesuré dans le jeu |
+| Mémoire du titre sans copie sous Wine/vkd3d-proton, sur demande : les vues du pool de pages ouvertes en place à travers une vue à nous (`VICTORY_INPLACE_VIEWS=1`, avec `VICTORY_INPLACE=1` ou `2`) ; actif dans `linux-nvidia` depuis le 2026-11-29 (niveau 1 + vues + couture) | `third_party/victory/crates/victory-gpu/src/inplace/wine.rs`, `inplace.rs` ; `LINUX_NVIDIA_ZERO_COPY` dans `crates/anyxboxx/src/run/settings.rs` | tests unitaires (verdict, lignes de découpe) et tests WARP (écrits, pas encore compilés) ; pas mesuré dans le jeu |
 | Repris de [M1LK](https://github.com/3cvil/M1LK) : le retour de la mémoire write-combining sauté (`VICTORY_SKIP_WC_BACK=1`), le watchdog du titre désarmé (`VICTORY_NO_WATCHDOG=1`), les deux dans le seul profil `linux-nvidia` ; les rectangles d'effacement envoyés par lots de 16 (tout GPU, même résultat) | `third_party/victory/crates/victory-gpu/src/wc_back.rs`, `host.rs`, `list.rs` ; `victory-hle/src/modules/xmem.rs` ; `victory-loader/src/watchdog.rs` ; `apps/victory/src/run.rs` | tests unitaires (écrits, pas encore compilés) ; mesuré par M1LK sous Windows (plus bas), pas sous Linux |
 | Repris de [VIctory-Tux](https://github.com/itzwayago/VIctory-Tux) : les crochets de copie de Wine du portage 2 du rendu (`VICTORY_PORT_DESCRIPTORS=1`), le décalage d'emplacement (`VICTORY_SLOT_BIAS=1`), les tables aux seuls emplacements lus (`VICTORY_TABLE_NAMED_ONLY=1`), `VICTORY_HEAP_ROUND`, les relectures de textures asynchrones (`VICTORY_TEXBACK_ASYNC=1`), le retrait sélectif de niveaux (`VICTORY_TEXTURE_MIP_DROP=1`), `VICTORY_SKIP_WC_BACK=2`, les nombres mesh dynamiques aussi dans le repli mesh (`VICTORY_MESH_DYN_COUNTS=1`), `VICTORY_SKIP_RT=1` ; tous désactivés par défaut, les trois premiers avec `VICTORY_WAIT_RESIDENT=0` et les tampons sur la carte dès 256 Kio dans `linux-nvidia` | `third_party/victory/crates/victory-gpu/src/port_descriptors.rs`, `texback.rs`, `resource.rs`, `wc_back.rs`, `shadow.rs`, `pipeline/make.rs` ; `victory-hle/src/modules/kernel.rs` ; `victory-shader/src/emit/lower.rs`, `shader.rs`, `mod.rs` ; `victory-gpu/src/descriptor/host.rs`, `draw.rs`, `pipeline.rs` | tests unitaires et un test WARP/GPU (écrits, pas encore compilés) ; mesuré par VIctory-Tux sur une RTX 2060 SUPER sous Proton (plus bas), pas ici |
 
@@ -240,7 +240,7 @@ sont lus comme `VICTORY_*` en interne ; les nôtres gardent les noms `VICTORY_*`
 
 | Réglage | Ce qu'il fait | Mesure de M1LK | Ici |
 | --- | --- | --- | --- |
-| `VICTORY_SKIP_WC_BACK=1` | Ce que les shaders ont écrit dans une copie sur la carte d'une mémoire que le titre a réservée en write-combining (il ne la relit presque pas) n'est pas rapatrié dans la mémoire du titre ; les plages qui ne tiennent pas entières dans une telle réservation sont rapatriées comme avant. Des octets périmés sont possibles là où le processeur écrit une partie d'un morceau écrit par la carte. | essai 5 : retour 170 → 28 ms par image, médiane 2,8 → 3,6 i/s ; gardé dans tous les essais suivants | repris ; actif dans `linux-nvidia` (`--override VICTORY_SKIP_WC_BACK=0` le coupe) |
+| `VICTORY_SKIP_WC_BACK=1` | Ce que les shaders ont écrit dans une copie sur la carte d'une mémoire que le titre a réservée en write-combining (il ne la relit presque pas) n'est pas rapatrié dans la mémoire du titre ; les plages qui ne tiennent pas entières dans une telle réservation sont rapatriées comme avant. Des octets périmés sont possibles là où le processeur écrit une partie d'un morceau écrit par la carte. | essai 5 : retour 170 → 28 ms par image, médiane 2,8 → 3,6 i/s ; gardé dans tous les essais suivants | repris ; `linux-nvidia` le mettait à 1 jusqu'au 2026-11-29, désormais 0 : il rendait le monde blanc sur une GTX 1070 sous Linux |
 | `VICTORY_NO_WATCHDOG=1` | Deux patchs vérifiés octet par octet (build 1.0.2.1 ; laissés tels quels, en le disant, si les octets diffèrent) empêchent le watchdog du titre de terminer la partie quand son thread principal reste bloqué environ 30 s. | actif par défaut dans le lanceur de M1LK ; ses essais de 20 minutes l'avaient. Un troisième patch (arrêter le thread du watchdog) y a été retiré : le titre n'affichait plus rien | repris ; actif dans `linux-nvidia` |
 | lots d'effacement de 16 | Les effacements de cible de rendu et de profondeur à nombreux rectangles sont découpés en appels de 16 : le pilote NVIDIA sous Windows tue le processus à 64 ou plus | essai 8 (avec la correction de format plus bas) : plus de perte du périphérique | repris, tout GPU (même résultat) |
 | `M1LK_LOWCOMMIT_BACKOFF=1` | Envois de textures différés et préparation anticipée plafonnée quand le commit est bas | essai 38 : 4,7 contre 4,5 i/s en marchant, pic de RAM -0,4 Go, dans le bruit | pas repris : notre base le fait déjà, par défaut (`victory-gpu/src/residency.rs` : `admit_texture_pass`, `allocation_error`, `prefetch_limit`) |
@@ -494,6 +494,24 @@ du changement peuvent contenir des dessins des deux réglages ; chaque réglage 
 dispatch ou morceau atterri, donc les deux cas restent cohérents. Coût sans armement : aucun (le module n'est pas
 dans les builds release) ; armé, une lecture de verrou par dessin pour la liste à sauter et une lecture de fichier
 toutes les 2 s.
+
+## Changements du profil et du retour des copies (2026-11-29)
+
+- Vues de constantes racines d'octets écrits par un shader (`VICTORY_PLACE_CONSTANTS`, actif ; `0` = l'ancien
+  remplissage par le processeur). Un CBV racine dont l'adresse dans la copie de l'hôte n'est pas alignée sur 256 octets
+  était rempli depuis la mémoire du titre par le processeur à la soumission ; quand un shader plus tôt dans la file
+  avait écrit ces octets, le fil de soumission attendait que les vols atterrissent. Essai M (GTX 1070, attente tardive
+  2, lignes de reproche du build de diagnostic) : 150-180 ms par image pour une vue racine de 208 octets, 40-50 ms pour
+  une de 400. La liste copie désormais les octets sur la carte à la place du dessin (comme pour les textures,
+  `place_source`). Testé sur la 1070 ; pas encore mesuré dans le jeu.
+- `linux-nvidia` active la mémoire sans copie : `VICTORY_INPLACE=1`, `VICTORY_INPLACE_VIEWS=1`,
+  `VICTORY_INPLACE_STITCH=1` (essai Z : 14 minutes dans le monde, aucun plantage, mémoire épinglée du pilote
+  4,5 -> 3,3 Go). Niveau 1, pas 2 : les tampons du titre en place ne vont pas avec l'attente tardive 2.
+  `--override VICTORY_INPLACE=0` la coupe.
+- `linux-nvidia` met `VICTORY_SKIP_WC_BACK=0` (était 1) : sauter le retour write-combining rendait le monde blanc au
+  bout de quelques secondes ; l'essai A avec 0 a dessiné pendant 16 minutes.
+- Le bloc matériel de l'overlay dit quel chemin la carte prend : mesh natif ou repli en compute, barycentriques natives
+  ou émulées.
 
 ## À mesurer d'abord (build diagnostics)
 
