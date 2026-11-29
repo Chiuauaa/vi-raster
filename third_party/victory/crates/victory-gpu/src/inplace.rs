@@ -83,7 +83,11 @@ pub(crate) fn probe_level() -> u8 {
 /// not yet run writes through such a buffer. With every submission waited
 /// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
 /// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// declare. So 2 does not meet late wait: with [`crate::host::late`] on, 2
+/// is taken as 1 (windows only) and a warning says so, unless
+/// `VICTORY_INPLACE_LATE_OK=1` asks for both anyway (an experiment: run L2,
+/// 2026-11-28, ran both and showed nothing wrong in 3 minutes, but a stale
+/// read there has no counter to show it).
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
@@ -92,7 +96,26 @@ pub(crate) fn probe_level() -> u8 {
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| {
+        let asked = std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let both = std::env::var_os("VICTORY_INPLACE_LATE_OK").is_some_and(|v| v == "1");
+        let level = level_with_late(asked, crate::host::late(), both);
+        if level != asked {
+            tracing::warn!(
+                asked,
+                taken = level,
+                "VICTORY_INPLACE=2 does not meet late wait (VICTORY_LATE_WAIT): title buffers stay copies, \
+                 windows stay in place; VICTORY_INPLACE_LATE_OK=1 asks for both"
+            );
+        }
+        level
+    })
+}
+
+/// [`level`] from the asked level, whether late wait is on, and whether
+/// `VICTORY_INPLACE_LATE_OK=1` asks for both.
+fn level_with_late(asked: u8, late: bool, both: bool) -> u8 {
+    if asked >= 2 && late && !both { 1 } else { asked }
 }
 
 /// The most title memory in place at once, in bytes
@@ -1371,6 +1394,17 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn title_buffers_in_place_do_not_meet_late_wait() {
+        // 2 with late wait: windows only, unless asked for both.
+        assert_eq!(level_with_late(2, true, false), 1);
+        assert_eq!(level_with_late(2, true, true), 2);
+        // Without late wait, or below 2, the asked level stays.
+        assert_eq!(level_with_late(2, false, false), 2);
+        assert_eq!(level_with_late(1, true, false), 1);
+        assert_eq!(level_with_late(0, true, false), 0);
+    }
 
     #[test]
     fn uncapped_section_views_include_every_alias() {
