@@ -387,8 +387,7 @@ Désormais (`VICTORY_BARY_GS`, actif sauf `0`), sur un hôte sans barycentriques
 
 Tests écrits : vérifications du plan et du conteneur (`bary_gs_tests`), et un test d'image contre les
 barycentriques natives de WARP pour une liste et un strip, perspective et noperspective, sur des sommets de w
-différents (`barycentric_stage_draws_as_native_barycentrics`). Tous passent sur la GTX 1070 (vkd3d-proton master sous Wine)
-et WARP, le 2026-11-28. En jeu (essai de 01:04) : les cheveux sont dessinés, 41 pipelines « graphics + barycentrics »
+différents (`barycentric_stage_draws_as_native_barycentrics`). Tous passent sur la GTX 1070 (vkd3d-proton master sous Wine), le 2026-11-28 (correction du 2026-11-28 : sous Wine, DXGI n'a pas de WARP, `EnumWarpAdapter` rend l'adaptateur matériel ; la moitié « WARP » de ces tests a donc tourné elle aussi sur la GTX 1070 : une seule implémentation, pas de vérification croisée). En jeu (essai de 01:04) : les cheveux sont dessinés, 41 pipelines « graphics + barycentrics »
 faits, aucun refusé.
 
 ## Repli mesh : sortie dimensionnée par les comptes vus, élimination (2026-11-28, désactivés par défaut, non mesurés)
@@ -402,7 +401,7 @@ mesurés (point c du plan d'optimisation) :
   tour plus tard, de mots que le processeur lit déjà : aucun travail processeur nouveau.
 - `VICTORY_MESH_CULL=1` : le compute shader du repli élimine chaque primitive dont les trois coins sont au-delà
   du même plan latéral (x ou y au-delà de +-w), après une barrière de groupe. Test d'image : aucun texel ne
-  change (GTX 1070 et WARP). Fait partie de la traduction (clé du cache).
+  change (GTX 1070 (correction du 2026-11-28 : sous Wine, DXGI n'a pas de WARP, `EnumWarpAdapter` rend l'adaptateur matériel ; la moitié « WARP » de ces tests a donc tourné elle aussi sur la GTX 1070 : une seule implémentation, pas de vérification croisée)). Fait partie de la traduction (clé du cache).
 - memwatch montre les tampons du repli sur leur propre ligne.
 
 ## Repli mesh : un seul tampon de sortie partagé (`VICTORY_MESH_SHARED=1`, 2026-11-28, désactivé par défaut, non mesuré)

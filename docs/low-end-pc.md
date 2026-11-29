@@ -412,8 +412,7 @@ and 2 (the console's i and j; vertex 0's was never read). So a pixel shader take
 `TRANSLATOR_VERSION` 4 (every shader translates again once).
 
 Checked: `fetched_vertices_draw_as_copied_ones` (an attribute different at each vertex, first-half
-interpolation through the fallback: fetched and copied pictures equal, varying 0.016-0.484, on the GTX 1070
-and WARP) and the other 30 barycentric and mesh fallback tests; the four book entries of the two culprit pairs
+interpolation through the fallback: fetched and copied pictures equal, varying 0.016-0.484, on the GTX 1070 (correction 2026-11-28: under Wine DXGI has no WARP, `EnumWarpAdapter` returns the hardware adapter, so the "WARP" half of these tests ran on the GTX 1070 as well: one implementation only, no cross-check)) and the other 30 barycentric and mesh fallback tests; the four book entries of the two culprit pairs
 made 12 times in 12 with `victory warm --these`. `VICTORY_BARY_FETCH=0`: copies as before (with packing,
 `VICTORY_BARY_PACK`, and at most `VICTORY_BARY_MAX_ROWS` stand-in registers). Test aids kept:
 `VICTORY_FALLBACK_DENY=<hashes>` (refuse those fallback pipelines before the driver sees them),
@@ -439,8 +438,7 @@ Now (`VICTORY_BARY_GS`, on unless `0`), on a host without barycentrics, such a p
 
 Tests written: plan and container checks (`bary_gs_tests`), and a picture test against WARP's native
 barycentrics for a triangle list and a strip, perspective and noperspective, on vertices of different w
-(`barycentric_stage_draws_as_native_barycentrics`). All pass on the GTX 1070 (vkd3d-proton master under Wine)
-and WARP, 2026-11-28. In game (01:04 run): the hair draws, 41 "graphics + barycentrics" pipelines made, none refused.
+(`barycentric_stage_draws_as_native_barycentrics`). All pass on the GTX 1070 (vkd3d-proton master under Wine), 2026-11-28 (correction 2026-11-28: under Wine DXGI has no WARP, `EnumWarpAdapter` returns the hardware adapter, so the "WARP" half of these tests ran on the GTX 1070 as well: one implementation only, no cross-check). In game (01:04 run): the hair draws, 41 "graphics + barycentrics" pipelines made, none refused.
 
 ## Mesh fallback: output sized by the counts seen, culling (2026-11-28, off by default, not measured)
 
@@ -453,7 +451,7 @@ optimisation plan):
   from words the CPU already reads (the list's budget notes): no new CPU work.
 - `VICTORY_MESH_CULL=1`: the fallback's compute shader culls each primitive whose three corners lie past the same
   side plane (x or y beyond +-w), after a group barrier; the vertex shader then reads one cache line for culled
-  primitives. Picture test: culling changes no texel (GTX 1070 and WARP). Part of the translation (cache key).
+  primitives. Picture test: culling changes no texel (GTX 1070 (correction 2026-11-28: under Wine DXGI has no WARP, `EnumWarpAdapter` returns the hardware adapter, so the "WARP" half of these tests ran on the GTX 1070 as well: one implementation only, no cross-check)). Part of the translation (cache key).
 - memwatch shows the fallback's buffers as their own line ("mesh fallback buffers (of the card scratch)").
 - With `VICTORY_MESH_FIT=1`, nothing is written or drawn past the fitted buffer (the plan cuts each record to
   the room, as it always cut to the cap), and the records the room cuts are counted on the card (the plan's
