@@ -98,6 +98,8 @@ impl Reader {
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
+            #[cfg(feature = "diagnostics")]
+            let span = super::passes::begin_copy(&self.list, super::passes::Kind::Copies);
             for (i, page) in pages.iter().enumerate() {
                 let (resource, offset) = page.source();
                 self.list.CopyBufferRegion(
@@ -108,6 +110,8 @@ impl Reader {
                     PAGE as u64,
                 );
             }
+            #[cfg(feature = "diagnostics")]
+            super::passes::end(&self.list, span);
             self.list.Close()?;
             let list = self.list.cast()?;
             self.outstanding.reserve(pages.len() + 1);

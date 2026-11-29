@@ -269,9 +269,13 @@ impl Worker {
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
+            #[cfg(feature = "diagnostics")]
+            let span = crate::host::passes::begin_copy(&self.list, crate::host::passes::Kind::Copies);
             for job in jobs {
                 job.record(&self.list);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::host::passes::end(&self.list, span);
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;

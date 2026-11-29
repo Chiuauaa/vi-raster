@@ -212,6 +212,8 @@ pub(super) fn record_on(
     spec: Spec,
 ) {
     let constants = spec.constants(count.is_some());
+    #[cfg(feature = "diagnostics")]
+    let span = crate::host::passes::begin(l, crate::host::passes::Kind::MeshFallback);
     // SAFETY: an open list; our root signature and pipeline; live buffers
     // in the states named (the title's count buffer is read through
     // implicit promotion, as the clamp reads it).
@@ -236,6 +238,8 @@ pub(super) fn record_on(
             transition(plan, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
         ]);
     }
+    #[cfg(feature = "diagnostics")]
+    crate::host::passes::end(l, span);
 }
 
 /// What the pass writes, worked out on the CPU: the plan's dwords for

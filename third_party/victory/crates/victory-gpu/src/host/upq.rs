@@ -172,10 +172,14 @@ pub(super) unsafe fn send(
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
             let mut at = 0u64;
+            #[cfg(feature = "diagnostics")]
+            let span = super::passes::begin_copy(&slot.list, super::passes::Kind::Copies);
             for &(_, offset, cpu, bytes) in ranges {
                 slot.list.CopyBufferRegion(&bounce, at, cpu, offset, bytes);
                 at += bytes.next_multiple_of(256);
             }
+            #[cfg(feature = "diagnostics")]
+            super::passes::end(&slot.list, span);
             slot.list.Close()?;
             q.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&slot.list)?)]);
             q.sent += 1;

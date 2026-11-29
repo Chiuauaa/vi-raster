@@ -1756,9 +1756,13 @@ fn record_twin_copy(
     if colour && twin.plane.is_some() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
+    #[cfg(feature = "diagnostics")]
+    let span = passes::begin(list, passes::Kind::Copies);
     let Some(through) = &twin.through else {
         // SAFETY: an open list and two live textures.
         unsafe { list.CopyResource(to, from) };
+        #[cfg(feature = "diagnostics")]
+        passes::end(list, span);
         return;
     };
     // A stencil plane and its twin: each mip and slice of the plane goes
@@ -1821,6 +1825,8 @@ fn record_twin_copy(
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
     }
+    #[cfg(feature = "diagnostics")]
+    passes::end(list, span);
 }
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
@@ -4268,6 +4274,8 @@ mod send;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
+pub(crate) mod passes;
+#[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
@@ -4949,6 +4957,8 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
+                    #[cfg(feature = "diagnostics")]
+                    let copying = passes::begin(list, passes::Kind::Copies);
                     if let Some(own) = &own {
                         // With `upq`: the submission's own memory (the PC's)
                         // comes whole into a buffer of ours in the card's on
@@ -5005,6 +5015,10 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    passes::end(list, copying);
+                    #[cfg(feature = "diagnostics")]
+                    let hashing = passes::begin(list, passes::Kind::CardCompare);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -5043,6 +5057,8 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    passes::end(list, hashing);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -5136,6 +5152,8 @@ impl Host {
                             }),
                         },
                     }]);
+                    #[cfg(feature = "diagnostics")]
+                    let comparing = passes::begin(list, passes::Kind::CardCompare);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -5150,6 +5168,8 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    passes::end(list, comparing);
                     list.Close()?;
                     list.cast()
                 })()
@@ -5407,9 +5427,17 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                #[cfg(feature = "diagnostics")]
+                let fetching = if copy_queue.is_some() {
+                    passes::begin_copy(&list, passes::Kind::Copies)
+                } else {
+                    passes::begin(&list, passes::Kind::Copies)
+                };
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
+                #[cfg(feature = "diagnostics")]
+                passes::end(&list, fetching);
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
@@ -5732,9 +5760,13 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let fetching = passes::begin(list, passes::Kind::Copies);
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    passes::end(list, fetching);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();

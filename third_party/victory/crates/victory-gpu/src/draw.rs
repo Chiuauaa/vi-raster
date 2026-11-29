@@ -3867,6 +3867,9 @@ impl State {
         let gpu = unsafe { out.GetGPUVirtualAddress() };
         list.keep(out);
         let signature = |kind, stride| host_signature(kind, stride);
+        // The compute pass only: the draw below is the title's rendering.
+        #[cfg(feature = "diagnostics")]
+        let span = crate::host::passes::begin(l, crate::host::passes::Kind::MeshFallback);
         // SAFETY: an open list with the compute pass bound; the buffers live
         // while the list holds them.
         unsafe {
@@ -3893,6 +3896,8 @@ impl State {
                 ),
             ]);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::host::passes::end(l, span);
         self.drew(
             list,
             Some(&f.compute),

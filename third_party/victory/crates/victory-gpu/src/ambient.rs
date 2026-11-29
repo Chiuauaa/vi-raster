@@ -627,6 +627,8 @@ fn record(l: &ID3D12GraphicsCommandList, pass: &Pass, role: Role, views: &Views,
     let count = if all { WORDS } else { OLD_WORDS };
     #[cfg(not(test))]
     let count = WORDS;
+    #[cfg(feature = "diagnostics")]
+    let span = crate::host::passes::begin(l, crate::host::passes::Kind::Ambient);
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the caller keeps.
@@ -677,6 +679,8 @@ fn record(l: &ID3D12GraphicsCommandList, pass: &Pass, role: Role, views: &Views,
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    crate::host::passes::end(l, span);
 }
 
 #[cfg(test)]

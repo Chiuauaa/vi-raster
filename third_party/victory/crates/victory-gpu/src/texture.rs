@@ -934,6 +934,8 @@ fn record_upload(
         list.defer_host(move || crate::texlate::whole(texture));
     }
     // The staging/plane upload buffer lives until the list is reset.
+    #[cfg(feature = "diagnostics")]
+    let span = crate::host::passes::begin(&list.list, crate::host::passes::Kind::Copies);
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
         {
@@ -984,6 +986,8 @@ fn record_upload(
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    #[cfg(feature = "diagnostics")]
+    crate::host::passes::end(&list.list, span);
 }
 
 fn fill_plane(
@@ -1043,6 +1047,8 @@ fn prefill_levels(list: &HostList, copy: &crate::resource::HostTexture, levels: 
     // SAFETY: the mapping holds `total` bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
     list.keep(&buffer);
+    #[cfg(feature = "diagnostics")]
+    let span = crate::host::passes::begin(&list.list, crate::host::passes::Kind::Copies);
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1059,6 +1065,8 @@ fn prefill_levels(list: &HostList, copy: &crate::resource::HostTexture, levels: 
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    #[cfg(feature = "diagnostics")]
+    crate::host::passes::end(&list.list, span);
     copy.prefilled.store(levels, Relaxed);
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true

@@ -640,6 +640,7 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
 
@@ -3527,6 +3528,164 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let what = if run == 0 { "each clamped on its own".to_owned() } else { format!("a batch every {run}") };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
         }
+    }
+
+    const HEAVY_CS: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer hits : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint prev;
+    for (uint i = 0; i < 128; i++) {
+        hits.InterlockedAdd(((id.x + i) & 63) * 4, 1, prev);
+    }
+}
+"#;
+
+    /// The meter of the card's time by kind of work (`crate::host::passes`),
+    /// on the software adapter and on the card: a known dispatch inside a
+    /// span of one kind is timed in that kind, a kind with nothing in its
+    /// span is about nothing, and a kind never begun has no spans.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn pass_meter_times_a_dispatch_in_its_kind_on_warp_and_the_card() {
+        use crate::host::passes::{Kind, Meter, Span};
+        let mut ran = 0;
+        for software in [true, false] {
+            let Some(mut gpu) = WarpHarness::on(software) else {
+                continue;
+            };
+            // SAFETY: a plain query.
+            let frequency = unsafe { gpu.queue.GetTimestampFrequency() }.unwrap();
+            let meter = Meter::new(&gpu.device, frequency).expect("the meter must be made");
+            let heavy = compile_cs(&gpu.device, HEAVY_CS).expect("the heavy worker must compile");
+            let hits = gpu.default_uav(4096);
+            let (one, two) = (meter.begin(&gpu.list, Kind::Ambient), Span::NONE);
+            assert_ne!(one, two);
+            // SAFETY: an open list; our root signature and pipeline; a live buffer.
+            unsafe {
+                gpu.list.SetComputeRootSignature(&heavy.root);
+                gpu.list.SetPipelineState(&heavy.pso);
+                gpu.list.SetComputeRootUnorderedAccessView(0, hits.GetGPUVirtualAddress());
+                gpu.list.Dispatch(2048, 1, 1);
+                gpu.list.ResourceBarrier(&[uav_barrier()]);
+            }
+            meter.end(&gpu.list, one);
+            // A kind with nothing between its stamps.
+            let empty = meter.begin(&gpu.list, Kind::CardCompare);
+            meter.end(&gpu.list, empty);
+            // Lists of a copy queue are untimed where the device cannot stamp them.
+            if !meter.copy_timed() {
+                assert_eq!(meter.begin_copy(&gpu.list, Kind::Copies), Span::NONE);
+            }
+            gpu.submit_and_wait();
+            let taken = meter.take();
+            let (ambient, compare) = (taken.direct.kinds[Kind::Ambient as usize], taken.direct.kinds[Kind::CardCompare as usize]);
+            eprintln!(
+                "software {software}: ambient {} ticks of {frequency}/s in {} span, empty kind {} ticks, copy queue stamps {}",
+                ambient.ticks,
+                ambient.count,
+                compare.ticks,
+                meter.copy_timed()
+            );
+            assert_eq!((ambient.count, compare.count), (1, 1), "software {software}");
+            assert!(ambient.ticks > 0, "software {software}: the dispatch took no time");
+            assert!(compare.ticks * 8 < ambient.ticks, "software {software}: {} against {}", compare.ticks, ambient.ticks);
+            for kind in [Kind::MeshFallback, Kind::Copies] {
+                assert_eq!(taken.direct.kinds[kind as usize].count, 0);
+            }
+            assert_eq!(taken.direct.all.count, 2);
+            assert_eq!(taken.direct.bad, 0);
+            assert_eq!(taken.lost, 0);
+            assert_eq!(taken.untimed[Kind::Copies as usize], u64::from(!meter.copy_timed()));
+            // Read: the next take is empty.
+            assert_eq!(meter.take().direct.all.count, 0);
+            ran += 1;
+        }
+        // (Neither adapter: nothing to check here.)
+        let _ = ran;
+    }
+
+    /// A copy on a copy queue is timed in the copy queue's clock when the
+    /// device stamps those lists, and counted as untimed when it does not.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn pass_meter_times_a_copy_queue_list_or_says_untimed() {
+        use crate::host::passes::{Kind, Meter};
+        let Some(gpu) = WarpHarness::on(false) else {
+            return;
+        };
+        // SAFETY: a plain query.
+        let frequency = unsafe { gpu.queue.GetTimestampFrequency() }.unwrap();
+        let meter = Meter::new(&gpu.device, frequency).expect("the meter must be made");
+        const SIZE: u64 = 64 << 20;
+        let (from, to) = (gpu.default_uav(SIZE), gpu.default_uav(SIZE));
+        // SAFETY: plain object creation; an open copy list over live buffers.
+        let (queue, allocator, list) = unsafe {
+            let queue: ID3D12CommandQueue = gpu
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).unwrap();
+            (queue, allocator, list)
+        };
+        // One run of the copy list, stamped or not; the wait is bounded (15 s).
+        let mut value = 0;
+        let mut run = |stamped: bool| {
+            // SAFETY: the list was closed and run (or is new); the buffers live.
+            unsafe {
+                if value > 0 {
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                }
+                let span = if stamped { meter.begin_copy(&list, Kind::Copies) } else { crate::host::passes::Span::NONE };
+                for _ in 0..8 {
+                    list.CopyBufferRegion(&to, 0, &from, 0, SIZE);
+                }
+                meter.end(&list, span);
+                list.Close().unwrap();
+                value += 1;
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&gpu.fence, value).unwrap();
+                gpu.fence.SetEventOnCompletion(value, gpu.event).unwrap();
+                WaitForSingleObject(gpu.event, 15_000) == WAIT_OBJECT_0
+            }
+        };
+        assert!(run(false), "a plain copy on a copy queue did not finish in 15 s");
+        assert!(run(true), "a copy on a copy queue with stamps did not finish in 15 s (copy queue stamps {})", meter.copy_timed());
+        let taken = meter.take();
+        eprintln!("copy queue stamps {}: {:?} untimed {:?}", meter.copy_timed(), taken.copy.kinds[Kind::Copies as usize], taken.untimed);
+        if meter.copy_timed() {
+            assert_eq!(taken.copy.kinds[Kind::Copies as usize].count, 1);
+            assert!(taken.copy.kinds[Kind::Copies as usize].ticks > 0);
+            assert_eq!(taken.untimed, [0; 4]);
+        } else {
+            assert_eq!(taken.copy.kinds[Kind::Copies as usize].count, 0);
+            assert_eq!(taken.untimed[Kind::Copies as usize], 1);
+        }
+        // Nothing of it went to the drawing queue's clock.
+        assert_eq!(taken.direct.all.count, 0);
+    }
+
+    /// With the switch off the host's meter is not made and the calls record
+    /// nothing in a list.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn pass_meter_off_records_nothing() {
+        use crate::host::passes::{self, Kind, Span};
+        if passes::on() {
+            return;
+        }
+        let Some(gpu) = WarpHarness::on(true) else {
+            return;
+        };
+        assert_eq!(passes::begin(&gpu.list, Kind::Ambient), Span::NONE);
+        assert_eq!(passes::begin_copy(&gpu.list, Kind::Copies), Span::NONE);
+        passes::end(&gpu.list, Span::NONE);
+        assert!(!passes::made());
     }
 }
 

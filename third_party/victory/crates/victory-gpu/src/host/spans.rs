@@ -66,7 +66,8 @@ impl Sums {
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SPANS").is_some_and(|v| v == "1"))
+    // (`VICTORY_PASS_SPANS=1` implies it: the kinds are shares of the busy time.)
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SPANS").is_some_and(|v| v == "1") || super::passes::on())
 }
 
 static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
@@ -145,6 +146,31 @@ impl Host {
     }
 }
 
+impl Spans {
+    /// Reads the stamps of the submissions the card has finished, oldest
+    /// first, so that a line has all that is done and not only what is
+    /// some [`SPANS`] submissions old. A slot the card has not written both
+    /// stamps of stays for the next reading.
+    fn drain(&mut self) {
+        for k in 0..SPANS {
+            let i = (self.next + k) % SPANS;
+            // SAFETY: inside the mapping; written by the card at whole words.
+            let (start, end) = unsafe {
+                let at = (self.data as *mut u64).add(2 * i);
+                let read = (at.read_volatile(), at.add(1).read_volatile());
+                if read.0 != 0 && read.1 != 0 {
+                    at.write_volatile(0);
+                    at.add(1).write_volatile(0);
+                }
+                read
+            };
+            if start != 0 && end != 0 {
+                self.sums.add(start, end);
+            }
+        }
+    }
+}
+
 /// The GPU timestamps the title was given since the last frame-rate line:
 /// how many, how often a later one was 1 ms or more after the one before
 /// (written with another submission), and where the first few lie.
@@ -198,6 +224,7 @@ pub(super) fn line(frames: f64) {
     let Some(Some(spans)) = made.as_mut() else {
         return;
     };
+    spans.drain();
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
@@ -208,6 +235,7 @@ pub(super) fn line(frames: f64) {
         ms(s.between),
         s.longest as f64 / spans.ticks_per_ms
     );
+    super::passes::line(frames, s.busy);
 }
 
 #[cfg(test)]
