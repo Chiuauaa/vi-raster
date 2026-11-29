@@ -6504,6 +6504,19 @@ impl Host {
             working(was_working);
             return Submission { fence: *submitted, ahead: Some((submitted, sent)) };
         }
+        // Stamps around the submission for `VICTORY_CARD_SPANS` and the
+        // per-pass meter, as the late path does above. Before, they went
+        // only into late submissions, so without `VICTORY_LATE_WAIT` (the
+        // linux-nvidia profile) the card's spans and the meter's line never
+        // showed (run1, 2026-11-28). Not with `VICTORY_GPU_TIMING`, which
+        // times each list on its own by `marks`.
+        #[cfg(feature = "diagnostics")]
+        if !timing()
+            && let Some([front, behind]) = self.span_lists()
+        {
+            lists.insert(0, Some(front));
+            lists.push(Some(behind));
+        }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         // (Each list on its own: a run's prelude, which brings its copies up
