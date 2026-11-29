@@ -182,7 +182,32 @@ anyxboxx run --profile linux-nvidia --game-dir <votre paquet> \
 ```
 
 `VICTORY_INPLACE=1` se limite aux fenêtres hors tampons ; `2` y ajoute les tampons du titre (pas les gros, gardés
-dans la mémoire de la carte) et ne doit pas rencontrer `VICTORY_LATE_WAIT=1` (le profil met `0`).
+dans la mémoire de la carte) et ne rencontre pas l'attente tardive : le profil pose `VICTORY_LATE_WAIT=2` (plus
+bas), donc victory-gpu prend `VICTORY_INPLACE=2` comme `1` (fenêtres seulement) et le signale, sauf si
+`VICTORY_INPLACE_LATE_OK=1` demande les deux (une expérience : les vols ne connaissent les écritures des shaders que
+par les plages que les copies déclarent, et un tampon du titre en place n'a pas de copie ; une lecture de notre part
+pourrait y voir des octets qu'une soumission encore en l'air n'a pas écrits, sans compteur pour le montrer).
+
+### Attente tardive étape 2 (`VICTORY_LATE_WAIT=2`, dans `linux-nvidia`)
+
+Les soumissions partent vers la carte sans attente pour chacune ; les octets du titre sont fusionnés sous les
+écritures des shaders des vols au lieu de les régler (victory-gpu `host.rs`, `late` et `late_exact`). Mesuré sur la
+GTX 1070 / i3-8100, runs Z (`0`) et L2 (`2`), 2026-11-28, tous deux avec le jeu mémoire (`WINDOW_KB=64`,
+`WINDOW_TAILS=1`, `TEXTURE_POOL=0`), `MESH_SHARED=1`, `INPLACE=2` + vues, le build de diagnostic ; images de
+2 000 à 3 300 dessins :
+
+| | Z (`0`) | L2 (`2`) |
+| --- | --- | --- |
+| fps (médiane) | 2,6 | 4,3 |
+| CPU ms par image (échantillonneur `/proc`) | 828 | 374 |
+| carte occupée / à l'arrêt entre soumissions, ms par image (`CARD_SPANS`) | ~186 / ~200 | 166 / 67 |
+| CPU du processus (400 % = 4 cœurs) | 221 % | 158 % |
+
+Aucun nouveau type d'avertissement, nombre de dessins stable (2 575 à 2 668 par image), pas de périphérique perdu.
+Limites : L2 est resté environ 3 minutes dans le monde, dans une scène immobile, et Z partait d'une autre
+sauvegarde. Les deux tournaient avec `INPLACE=2`, que le profil n'autorise plus avec l'attente tardive ; la part du
+gain qui reste avec `INPLACE=1` reste à mesurer. Sous RADV l'attente tardive a perdu le périphérique (issue #184 du
+fork) : `linux-amd` garde `0`.
 
 Risques (aucun mesuré) :
 
@@ -300,8 +325,8 @@ Pas repris, et pourquoi :
   AVX2, les passes DXIL LICM et de repliement (`VICTORY_SHADER_OPT=447` : ici le masque est `& 127`, donc 447 vaut
   63, la valeur par défaut ; sans effet), `VICTORY_SPLIT_LDS_OPT` : d'autres bases de code, pas demandés ici.
 - `VICTORY_ASYNC_SUBMIT=1` : le nôtre existe mais demande l'attente tardive du relais (`VICTORY_LATE_WAIT` étape 3
-  ou le relais actif) ; `linux-nvidia` pose `VICTORY_LATE_WAIT=0` (la valeur mesurée de linux-amd, et la mémoire
-  sans copie en a besoin), donc le réglage dirait seulement qu'il ne peut pas démarrer. VIctory-Tux le fait
+  ou le relais actif) ; `linux-nvidia` pose maintenant `VICTORY_LATE_WAIT=2`, relais actif par défaut, donc il
+  pourrait démarrer, mais il n'est pas mesuré ici. VIctory-Tux le fait
   tourner avec `VICTORY_RELAY=2` et 3 threads d'atterrissage / 2 workers de pipelines sur 6 cœurs.
 - `VICTORY_PORT_CONSTANTS=1` (portage 1 du rendu) : laissé coupé. VIctory-Tux a dû ajouter une sonde sous Wine
   (un tas sur une vue de section lisait des zéros sous RADV, le monde noir), et une mémoire du titre en pages
@@ -344,8 +369,8 @@ Avec ce portage compilé, contre la passe du tas d'abord : `--override VICTORY_S
   surveillance des écritures).
 - `VKD3D_CONFIG=descriptor_heap,nodxr,no_staggered_submit,memory_allocator_skip_clear` et
   `VKD3D_SWAPCHAIN_PRESENT_MODE=IMMEDIATE` dans l'environnement.
-- Pas `VICTORY_SHADER_OPT=447` (sans effet ici), ni `VICTORY_ASYNC_SUBMIT=1` avec le `VICTORY_LATE_WAIT=0` du
-  profil.
+- Pas `VICTORY_SHADER_OPT=447` (sans effet ici), ni `VICTORY_ASYNC_SUBMIT=1` (non mesuré avec le
+  `VICTORY_LATE_WAIT=2` du profil).
 
 ## La mémoire à l'entrée du monde (essai 3, mesuré sur la GTX 1070 / i3-8100)
 

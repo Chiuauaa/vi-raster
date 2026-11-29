@@ -182,7 +182,29 @@ anyxboxx run --profile linux-nvidia --game-dir <your package> \
 ```
 
 `VICTORY_INPLACE=1` limits it to windows outside buffers; `2` adds title buffers (not the big ones kept in the
-card's memory) and must not meet `VICTORY_LATE_WAIT=1` (the profile sets `0`).
+card's memory) and does not meet late wait: the profile sets `VICTORY_LATE_WAIT=2` (below), so victory-gpu takes
+`VICTORY_INPLACE=2` as `1` (windows only) and logs a warning, unless `VICTORY_INPLACE_LATE_OK=1` asks for both (an
+experiment: the flights know shader writes only by the ranges copies declare, and a title buffer in place has no
+copy, so a read of ours there could see bytes a submission still in the air has not written; no counter shows it).
+
+### Late wait stage 2 (`VICTORY_LATE_WAIT=2`, in `linux-nvidia`)
+
+Submissions go to the card without a wait for each; the title's bytes are merged under the flights' shader writes
+instead of settling them (victory-gpu `host.rs`, `late` and `late_exact`). Measured on the GTX 1070 / i3-8100, runs
+Z (`0`) and L2 (`2`), 2026-11-28, both with the memory set (`WINDOW_KB=64`, `WINDOW_TAILS=1`, `TEXTURE_POOL=0`),
+`MESH_SHARED=1`, `INPLACE=2` + views, the diagnostics build; frames of 2,000-3,300 draws:
+
+| | Z (`0`) | L2 (`2`) |
+| --- | --- | --- |
+| fps (median) | 2.6 | 4.3 |
+| CPU ms a frame (`/proc` sampler) | 828 | 374 |
+| card busy / idle between submissions, ms a frame (`CARD_SPANS`) | ~186 / ~200 | 166 / 67 |
+| process CPU (400 % = 4 cores) | 221 % | 158 % |
+
+No new kind of warning, draw counts steady (2,575-2,668 a frame), no device lost. Limits: L2 stayed about
+3 minutes in the world in one standing scene, and Z started from another save. Both ran with `INPLACE=2`, which
+the profile no longer allows with late wait; the share of the gain left with `INPLACE=1` is still to measure.
+On RADV late wait lost the device (fork issue #184): `linux-amd` keeps `0`.
 
 Risks (none measured):
 
@@ -296,8 +318,8 @@ Not ported, and why:
   folding passes (`VICTORY_SHADER_OPT=447`: on this tree the mask is `& 127`, so 447 is 63, the default; a no-op),
   `VICTORY_SPLIT_LDS_OPT`: other code bases, not asked for this pass.
 - `VICTORY_ASYNC_SUBMIT=1`: ours exists but needs the relay's late wait (`VICTORY_LATE_WAIT` stage 3 or the relay
-  on); `linux-nvidia` sets `VICTORY_LATE_WAIT=0` (linux-amd's measured value, and zero-copy needs it), so the
-  switch would only log that it cannot start. VIctory-Tux runs it with `VICTORY_RELAY=2` and 3 land threads / 2
+  on); `linux-nvidia` now sets `VICTORY_LATE_WAIT=2` with the relay on by default, so it could start, but it is
+  not measured here. VIctory-Tux runs it with `VICTORY_RELAY=2` and 3 land threads / 2
   pipeline workers on 6 cores.
 - `VICTORY_PORT_CONSTANTS=1` (renderer port 1): left off. VIctory-Tux had to add a probe under Wine (a heap on a
   section view read zeros on RADV, the world black), and title memory in private pages that nothing watches made
@@ -337,8 +359,8 @@ With this port built, against the heap pass first: `--override VICTORY_SLOT_BIAS
   watch).
 - `VKD3D_CONFIG=descriptor_heap,nodxr,no_staggered_submit,memory_allocator_skip_clear` and
   `VKD3D_SWAPCHAIN_PRESENT_MODE=IMMEDIATE` in the environment.
-- Not `VICTORY_SHADER_OPT=447` (a no-op here), nor `VICTORY_ASYNC_SUBMIT=1` with the profile's
-  `VICTORY_LATE_WAIT=0`.
+- Not `VICTORY_SHADER_OPT=447` (a no-op here), nor `VICTORY_ASYNC_SUBMIT=1` (unmeasured with the
+  profile's `VICTORY_LATE_WAIT=2`).
 
 ## Memory at world entry (run 3, measured on the GTX 1070 / i3-8100)
 

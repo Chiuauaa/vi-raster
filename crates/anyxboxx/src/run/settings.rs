@@ -142,7 +142,12 @@ pub const LINUX_AMD: &[(&str, &str)] = &[
 /// Not measured in the game. Kept in sync with `crates/anyxboxx-launcher/profiles.toml` (`linux-nvidia`).
 pub const LINUX_NVIDIA: &[(&str, &str)] = &[
     ("VICTORY_SHADER_LOOP_LIMIT", "256"),
-    ("VICTORY_LATE_WAIT", "0"),
+    // Late wait stage 2 (submissions sent without a wait for each, title bytes merged under flights' writes).
+    // Measured on the GTX 1070 / i3-8100 (runs Z and L2, 2026-11-28, same memory set, scenes of 2,000-3,300
+    // draws): 2.6 -> 4.3 fps, CPU 828 -> 374 ms a frame (/proc sampler), card idle between submissions ~200 -> 67 ms;
+    // no new warning, draw counts steady, no device lost (L2: about 3 minutes in the world). On RADV it lost the
+    // device (fork issue #184), so linux-amd keeps 0. VICTORY_INPLACE=2 does not meet it: victory-gpu takes it as 1.
+    ("VICTORY_LATE_WAIT", "2"),
     ("VICTORY_WIDE_BACK", "0"),
     ("VICTORY_PIPELINE_WAIT_MS", "50"),
     // No VICTORY_TEXTURE_BUDGET_MB: a fixed texture limit replaces the check against the card's budget
@@ -204,8 +209,9 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
 /// Zero-copy title memory for `linux-nvidia`, NOT applied by the profile (untested in the game): the GPU reads and
 /// writes title memory in place through vkd3d-proton's `OpenExistingHeapFromAddress1` instead of host copies.
 /// `VICTORY_INPLACE=2`: windows and title buffers in private memory; `VICTORY_INPLACE_VIEWS=1`: also the page pool's
-/// views, through a view of ours (Wine only; victory-gpu `inplace/wine.rs`). Needs `VICTORY_LATE_WAIT=0`, which the
-/// profile sets. Turn it on with `--override VICTORY_INPLACE=2 --override VICTORY_INPLACE_VIEWS=1`
+/// views, through a view of ours (Wine only; victory-gpu `inplace/wine.rs`). Title buffers (`2`) need `VICTORY_LATE_WAIT=0`: the
+/// profile sets 2, so victory-gpu takes `VICTORY_INPLACE=2` as 1 unless `VICTORY_INPLACE_LATE_OK=1`.
+/// Turn it on with `--override VICTORY_INPLACE=2 --override VICTORY_INPLACE_VIEWS=1`
 /// (docs/low-end-pc.md).
 pub const LINUX_NVIDIA_ZERO_COPY: &[(&str, &str)] = &[("VICTORY_INPLACE", "2"), ("VICTORY_INPLACE_VIEWS", "1")];
 

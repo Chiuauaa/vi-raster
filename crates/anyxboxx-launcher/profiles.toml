@@ -106,7 +106,8 @@ note = "Proton values of linux-amd for an 8 GB card, DXVK not hiding the NVIDIA 
 
 [profile.env]
 VICTORY_SHADER_LOOP_LIMIT = "256"
-VICTORY_LATE_WAIT = "0"
+# Late wait stage 2: measured on a GTX 1070 / i3-8100 (2.6 -> 4.3 fps, CPU 828 -> 374 ms a frame); VICTORY_INPLACE=2 is then taken as 1.
+VICTORY_LATE_WAIT = "2"
 VICTORY_WIDE_BACK = "0"
 VICTORY_PIPELINE_WAIT_MS = "50"
 # No fixed VICTORY_TEXTURE_BUDGET_MB: it replaces the check against the card's budget, and with the render

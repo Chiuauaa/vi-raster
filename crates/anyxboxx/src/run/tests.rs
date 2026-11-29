@@ -464,16 +464,18 @@ fn linux_nvidia_profile_shows_the_card_as_nvidia_and_sets_the_proton_values() {
 }
 
 #[test]
-fn linux_nvidia_leaves_zero_copy_off_and_the_override_set_needs_no_late_wait() {
+fn linux_nvidia_leaves_zero_copy_off_and_turns_late_wait_stage_2_on() {
     for (key, _) in LINUX_NVIDIA_ZERO_COPY {
         assert!(
             LINUX_NVIDIA.iter().all(|(k, _)| k != key),
             "{key} stays off in the profile until measured"
         );
     }
+    // Late wait stage 2 (measured, runs Z/L2); victory-gpu then takes VICTORY_INPLACE=2 as 1.
+    assert!(LINUX_NVIDIA.contains(&("VICTORY_LATE_WAIT", "2")));
     assert!(
-        LINUX_NVIDIA.contains(&("VICTORY_LATE_WAIT", "0")),
-        "VICTORY_INPLACE=2 must not meet late wait"
+        LINUX_AMD.contains(&("VICTORY_LATE_WAIT", "0")),
+        "RADV lost the device with late wait"
     );
     let env = settings::base(&parse(&["--game-dir", "G", "--profile", "linux-nvidia"]));
     assert_eq!(value(&env, "VICTORY_INPLACE"), None);
