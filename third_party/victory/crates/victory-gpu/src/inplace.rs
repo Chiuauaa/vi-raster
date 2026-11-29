@@ -1511,6 +1511,21 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`warp`], or the card when there is no software adapter: under Wine
+    /// DXGI's `EnumWarpAdapter` returns the hardware adapter (no SOFTWARE
+    /// flag), so [`warp`] is `None` and every test that asks only for it
+    /// skips there without a word. For the tests that must run under Wine.
+    pub(crate) fn warp_or_card() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        if let Some(device) = warp() {
+            return Some(device);
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.ok()?;
+        device
+    }
+
     /// The probe, whole, on the software adapter: the same calls the card
     /// gets. The runtime's and the kernel's rules hold there; the card's
     /// driver is what a run with `VICTORY_INPLACE_PROBE=1` adds.

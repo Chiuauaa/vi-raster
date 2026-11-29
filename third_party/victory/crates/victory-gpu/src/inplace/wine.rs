@@ -613,4 +613,107 @@ mod tests {
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
     }
+
+    /// Feasibility of a stitched view (zero copy for title windows whose
+    /// pages are not one run of a section, `NOT_ONE_RUN`: 470 windows in
+    /// run1, 2026-11-28): pages of TWO sections, out of order, mapped one
+    /// after the other into one placeholder of ours, open as ONE heap
+    /// (`OpenExistingHeapFromAddress1` over the whole stitched range). The
+    /// GPU must read each section's bytes in the stitched order and its
+    /// writes must show in the right section, seen through another view.
+    /// vkd3d-proton falls back to memory of its own when an import fails
+    /// (module notes): then the GPU reads zeros and the test fails.
+    #[test]
+    fn warp_a_stitched_view_of_two_sections_opens_as_one_heap() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp_or_card() else {
+            eprintln!("stitched view: no device; skipped");
+            return;
+        };
+        if device.cast::<ID3D12Device13>().is_err() {
+            eprintln!("stitched view: no ID3D12Device13; skipped");
+            return;
+        }
+        const K: usize = 64 << 10;
+        const PAGES: usize = 4;
+        // The stitched order: (section, page of it).
+        const ORDER: [(usize, usize); PAGES] = [(0, 3), (1, 0), (0, 1), (1, 2)];
+        // SAFETY (the whole test): the sections, placeholder and views made
+        // here, all of PAGES * K bytes or one page.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let sections: Vec<_> = (0..2)
+                .map(|_| {
+                    let s = mem::CreateFileMappingW(
+                        windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                        std::ptr::null(),
+                        mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                        0,
+                        (PAGES * K) as u32,
+                        std::ptr::null(),
+                    );
+                    assert!(!s.is_null(), "{}", std::io::Error::last_os_error());
+                    s
+                })
+                .collect();
+            // The title's side: a whole view of each section, with a pattern
+            // that names section and offset.
+            let whole: Vec<*mut u8> = sections
+                .iter()
+                .map(|&s| {
+                    let v = mem::MapViewOfFile(s, mem::FILE_MAP_WRITE, 0, 0, PAGES * K).Value.cast::<u8>();
+                    assert!(!v.is_null(), "{}", std::io::Error::last_os_error());
+                    v
+                })
+                .collect();
+            let byte = |section: usize, offset: usize| (offset * 13 + section * 101 + 7) as u8;
+            for (s, &v) in whole.iter().enumerate() {
+                for i in 0..PAGES * K {
+                    *v.add(i) = byte(s, i);
+                }
+            }
+            // Ours: one placeholder, split into pages, each replaced by a
+            // view of the page ORDER names.
+            let hole = mem::VirtualAlloc2(process, std::ptr::null(), PAGES * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
+                .cast::<u8>();
+            assert!(!hole.is_null(), "{}", std::io::Error::last_os_error());
+            for page in 0..PAGES - 1 {
+                assert!(mem::VirtualFree(hole.add(page * K).cast(), K, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER) != 0, "split: {}", std::io::Error::last_os_error());
+            }
+            let mut stitched = Vec::new();
+            for (page, &(s, from)) in ORDER.iter().enumerate() {
+                let view = mem::MapViewOfFile3(sections[s], process, hole.add(page * K).cast(), (from * K) as u64, K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert!(view.Value == hole.add(page * K).cast(), "page {page}: {}", std::io::Error::last_os_error());
+                stitched.push(view);
+            }
+            let expected: Vec<u8> = ORDER.iter().flat_map(|&(s, from)| (0..K).map(move |i| byte(s, from * K + i))).collect();
+            assert!(std::slice::from_raw_parts(hole, PAGES * K) == &expected[..], "the CPU sees the stitched order");
+            // One heap over the whole stitched range, one buffer in it.
+            let heap = open(&device, crate::inplace::From::Part(hole as usize, PAGES * K)).unwrap_or_else(|e| panic!("the stitched range was refused as a heap: {e}"));
+            let buffer = crate::inplace::place(&device, &heap, 0, (PAGES * K) as u64).unwrap_or_else(|e| panic!("no buffer in the stitched heap: {e}"));
+            let mut rig = Rig::new(&device).unwrap();
+            let got = rig.fetch(&buffer, 0, PAGES * K).unwrap();
+            let wrong = got.iter().zip(&expected).position(|(a, b)| a != b);
+            assert!(wrong.is_none(), "the GPU reads other bytes than the sections' from byte {wrong:?} (zeros: the import fell back to memory of the host's)");
+            // A GPU write in stitched page 1 (section 1, page 0) shows in that
+            // section's own view, and only there.
+            rig.store(&buffer, K as u64 + 0x100, &[0xa5; 256]).unwrap();
+            assert!(std::slice::from_raw_parts(whole[1].add(0x100), 256).iter().all(|&b| b == 0xa5), "the GPU's write shows in section 1 page 0");
+            assert!((0..256).all(|i| *whole[0].add(0x100 + i) == byte(0, 0x100 + i)), "section 0 is untouched");
+            // A CPU write through the title's view of section 0 page 1 is what
+            // the GPU reads at stitched page 2.
+            fill(whole[0].add(K), 512, 0x3c);
+            let again = rig.fetch(&buffer, 2 * K as u64, 512).unwrap();
+            assert!(again == std::slice::from_raw_parts(whole[0].add(K), 512), "the GPU reads the title's later write");
+            eprintln!("stitched view: {PAGES} pages of 2 sections, out of order, read and written in place by the GPU");
+            drop((buffer, heap));
+            for view in stitched {
+                mem::UnmapViewOfFile2(process, view, 0);
+            }
+            for (&v, &s) in whole.iter().zip(&sections) {
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: v.cast() });
+                windows_sys::Win32::Foundation::CloseHandle(s);
+            }
+        }
+    }
 }
