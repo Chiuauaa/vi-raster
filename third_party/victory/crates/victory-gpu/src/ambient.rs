@@ -263,7 +263,7 @@ fn shade() -> [f32; 2] {
 }
 
 /// The occlusion of the surroundings over the stand-in
-/// (`VICTORY_AMBIENT_AO=<strength>[,<reach in metres>]`, suggested 1,1.5;
+/// (`VICTORY_AMBIENT_AO=<strength>[,<reach in metres>[,<thin>]]`, suggested 1,1.5;
 /// unset, 0 or `off`: none, the stand-in as it was: off until seen in the
 /// game; AnyXboxX's linux-nvidia profile sets it). Strength is the power the share of
 /// open sky is raised to (2: darker); the reach is how far around a surface
@@ -275,10 +275,18 @@ fn shade() -> [f32; 2] {
 struct Occlusion {
     strength: f32,
     reach: f32,
+    /// How much less an occluder counts the farther it stands in front of
+    /// the surface along the view (XeGTAO's thin occluder compensation, MIT;
+    /// 0: not at all, as before). Grass blades and fences in front of the
+    /// ground hide its sky on both sides in the depth alone, and the stand-in
+    /// was all the light it had (rays are off): the ground went black under
+    /// the grass (reported 2026-11-29, Jason's house). Their distance along
+    /// the view is stretched by `1 + thin` before the falloff.
+    thin: f32,
 }
 
 /// The suggested setting; [`OCCLUSION`]'s reach is also the one a strength alone takes.
-const OCCLUSION: Occlusion = Occlusion { strength: 1.0, reach: 1.5 };
+const OCCLUSION: Occlusion = Occlusion { strength: 1.0, reach: 1.5, thin: 0.0 };
 
 fn parse_occlusion(set: Option<&str>) -> Occlusion {
     let Some(set) = set.map(str::trim) else {
@@ -287,7 +295,8 @@ fn parse_occlusion(set: Option<&str>) -> Occlusion {
     let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
     let strength = parts.next().flatten().unwrap_or(0.0);
     let reach = parts.next().flatten().filter(|v| *v > 0.0).unwrap_or(OCCLUSION.reach);
-    Occlusion { strength, reach }
+    let thin = parts.next().flatten().unwrap_or(OCCLUSION.thin);
+    Occlusion { strength, reach, thin }
 }
 
 fn occlusion() -> Occlusion {
@@ -298,7 +307,7 @@ fn occlusion() -> Occlusion {
     }
     *SET.get_or_init(|| {
         let set = parse_occlusion(std::env::var("VICTORY_AMBIENT_AO").ok().as_deref());
-        tracing::info!(strength = set.strength, reach = set.reach, "the stand-in's occlusion (VICTORY_AMBIENT_AO)");
+        tracing::info!(strength = set.strength, reach = set.reach, thin = set.thin, "the stand-in's occlusion (VICTORY_AMBIENT_AO)");
         set
     })
 }
@@ -562,7 +571,10 @@ impl Knobs {
         words[11] = u32::from(self.probe);
         // Without texels for the occlusion (an image too large), none.
         match occlusion_grid(size) {
-            Some([scale, w, h]) => words[20..23].copy_from_slice(&[scale, w, h]),
+            Some([scale, w, h]) => {
+                words[20..23].copy_from_slice(&[scale, w, h]);
+                words[23] = self.occlusion.thin.to_bits();
+            }
             None => words[16] = 0.0f32.to_bits(),
         }
         words
@@ -747,8 +759,10 @@ mod tests {
         assert_eq!(parse_occlusion(None).strength, 0.0, "off unless asked for");
         assert_eq!(parse_occlusion(Some("0")).strength, 0.0);
         assert_eq!(parse_occlusion(Some("off")).strength, 0.0);
-        assert_eq!(parse_occlusion(Some("2")), Occlusion { strength: 2.0, reach: OCCLUSION.reach });
-        assert_eq!(parse_occlusion(Some(" 0.5 , 3 ")), Occlusion { strength: 0.5, reach: 3.0 });
+        assert_eq!(parse_occlusion(Some("2")), Occlusion { strength: 2.0, reach: OCCLUSION.reach, thin: 0.0 });
+        assert_eq!(parse_occlusion(Some(" 0.5 , 3 ")), Occlusion { strength: 0.5, reach: 3.0, thin: 0.0 });
+        assert_eq!(parse_occlusion(Some("1,1.5,0.7")), Occlusion { strength: 1.0, reach: 1.5, thin: 0.7 });
+        assert_eq!(parse_occlusion(Some("1,1.5,-2")).thin, 0.0, "no negative stretch");
         // A reach of nothing is the default one.
         assert_eq!(parse_occlusion(Some("1,0")).reach, OCCLUSION.reach);
         assert_eq!(parse_occlusion(Some("-1")).strength, 0.0);
@@ -797,7 +811,7 @@ mod tests {
             jump: 3.0,
             fresh: 0.0,
             dt: 0.033,
-            occlusion: Occlusion { strength: 0.0, reach: 1.5 },
+            occlusion: Occlusion { strength: 0.0, reach: 1.5, thin: 0.0 },
             smooth: 0.0,
             spread: 1.0,
         }

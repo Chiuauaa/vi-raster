@@ -434,7 +434,7 @@ fn knobs() -> Knobs {
         jump: 3.0,
         fresh: 0.0,
         dt: 0.033,
-        occlusion: Occlusion { strength: 0.0, reach: 1.5 },
+        occlusion: Occlusion { strength: 0.0, reach: 1.5, thin: 0.0 },
         smooth: 0.0,
         spread: 1.0,
     }
@@ -490,6 +490,55 @@ fn the_occlusion_darkens_a_corner_not_a_wall() {
     assert!((wall - plain).abs() < 0.02 * plain, "an open wall is as lit with the occlusion");
     assert!(edge < 0.85 * wall, "the edge of a corner is darker");
     assert!(away > edge + 0.05 && away > 0.9 * wall, "away from the edge the walls are open again");
+}
+
+/// Grass in front of the ground: blades one pixel wide, every sixth column,
+/// 0.7 m nearer than the wall behind them. Without the thin occluder
+/// compensation the wall between them goes dark; with it the blades count
+/// less and the wall is lit again, while a corner stays darker than a wall.
+#[test]
+fn thin_blades_in_front_darken_the_wall_less_with_compensation() {
+    let Some(mut gpu) = Gpu::new() else {
+        eprintln!("skipping: no D3D12 device");
+        return;
+    };
+    let mut k = knobs();
+    k.constant = 1.0;
+    k.shade = [0.0, 0.6];
+    let mut light_of = |depth: Vec<f32>, k: &Knobs| -> Vec<u32> {
+        let pass = passes(&mut gpu, SOURCE, true);
+        let scene = Scene::new(&mut gpu, SIZE, &depth, &[0; TEXELS], &[0; TEXELS]);
+        gpu.run(|g| scene.record(g, &pass, Role::Resolve, k));
+        scene.light(&mut gpu)
+    };
+    let mut blades = Vec::new();
+    for _y in 0..SIZE[1] {
+        for x in 0..SIZE[0] {
+            blades.push(0.1 / if x % 6 == 0 { 5.3 } else { 6.0 });
+        }
+    }
+    let between = |light: &[u32]| {
+        let (mut sum, mut n) = (0.0, 0.0);
+        for y in 70..110 {
+            for x in (120..200).filter(|x| x % 6 == 3) {
+                sum += luma(unpack(light[(y * SIZE[0] + x) as usize]));
+                n += 1.0;
+            }
+        }
+        sum / n
+    };
+    k.occlusion.strength = 1.0;
+    let open = between(&light_of(wall(SIZE), &k));
+    let plain = between(&light_of(blades.clone(), &k));
+    k.occlusion.thin = 4.0;
+    let thin = between(&light_of(blades, &k));
+    let (mid, rows) = (SIZE[0] / 2, 70..110);
+    let wall_thin = mean_over(&light_of(wall(SIZE), &k), mid - 2..mid + 2, rows.clone());
+    let edge_thin = mean_over(&light_of(corner(SIZE), &k), mid - 2..mid + 2, rows);
+    eprintln!("wall between blades: open {open:.4}, blades {plain:.4}, blades thin 4 {thin:.4}; corner {edge_thin:.4} of {wall_thin:.4}");
+    assert!(plain < 0.9 * open, "the blades darken the wall without compensation");
+    assert!(thin > plain + 0.5 * (open - plain), "with it, the wall gets most of its light back");
+    assert!(edge_thin < 0.95 * wall_thin, "a corner stays darker than an open wall");
 }
 
 /// The title's leftover light and the light surfaces send out, varied.

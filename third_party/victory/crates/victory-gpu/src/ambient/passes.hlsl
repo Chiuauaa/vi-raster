@@ -21,7 +21,8 @@ cbuffer Set : register(b0) {
     // stay (a factor); texels of the occlusion: a texel is `ao_scale` pixels
     // wide, `ao_width` x `ao_height` of them.
     float ao; float ao_radius; float smooth; float spread;
-    uint ao_scale; uint ao_width; uint ao_height; uint unused;
+    // Occluders in front along the view count less by `1 + ao_thin` (0: as before).
+    uint ao_scale; uint ao_width; uint ao_height; float ao_thin;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -220,8 +221,12 @@ void occlude(uint3 at : SV_DispatchThreadID) {
                 float3 d0 = seen(p + o, size) - c;
                 float3 d1 = seen(p - o, size) - c;
                 float l0 = max(length(d0), 1e-6), l1 = max(length(d1), 1e-6);
-                h0c = max(h0c, lerp(low0, dot(d0, v) / l0, saturate(l0 * fall_mul + fall_add)));
-                h1c = max(h1c, lerp(low1, dot(d1, v) / l1, saturate(l1 * fall_mul + fall_add)));
+                // The falloff over a distance whose part along the view is
+                // stretched: thin things in front (grass) fade sooner.
+                float3 thin = float3(1.0, 1.0, 1.0 + ao_thin);
+                float f0 = length(d0 * thin), f1 = length(d1 * thin);
+                h0c = max(h0c, lerp(low0, dot(d0, v) / l0, saturate(f0 * fall_mul + fall_add)));
+                h1c = max(h1c, lerp(low1, dot(d1, v) / l1, saturate(f1 * fall_mul + fall_add)));
             }
             float h0 = -acos(clamp(h1c, -1.0, 1.0));
             float h1 = acos(clamp(h0c, -1.0, 1.0));

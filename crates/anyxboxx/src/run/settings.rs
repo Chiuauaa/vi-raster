@@ -192,7 +192,9 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT", "0.8"),
     // Screen-space occlusion over the stand-in (less light leaking into rooms) and per-cell smoothing of its
     // estimate (no flicker as the view turns): GPU only, +0.22 ms at 1280x720 measured on a GTX 1070.
-    ("VICTORY_AMBIENT_AO", "1,1.5"),
+    // Third value: thin occluders (grass) in front count less (the ground went black under the grass at Jason's
+    // house; GPU test: blades 0.70 -> 0.98 of an open wall, a corner still 0.78).
+    ("VICTORY_AMBIENT_AO", "1,1.5,4"),
     ("VICTORY_AMBIENT_SMOOTH", "150,1.5"),
     // Ported from 3cvil/M1LK as 1 (write-combining copy-back skipped, measured there on Windows), now 0: on Linux
     // with a GTX 1070 it turned the world white a few seconds in (2026-11-28 01:04 run); Run A with 0 kept 2.1-5.6k

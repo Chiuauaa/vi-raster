@@ -510,6 +510,12 @@ toutes les 2 s.
   `--override VICTORY_INPLACE=0` la coupe.
 - `linux-nvidia` met `VICTORY_SKIP_WC_BACK=0` (était 1) : sauter le retour write-combining rendait le monde blanc au
   bout de quelques secondes ; l'essai A avec 0 a dessiné pendant 16 minutes.
+- `VICTORY_AMBIENT_AO` prend une troisième valeur, `thin` (la compensation des occultants fins de XeGTAO) : la
+  distance d'un occultant le long de la vue est étirée de `1 + thin` avant l'atténuation, si bien que les brins
+  d'herbe devant le sol ne lui cachent plus tout son ciel (le sol devenait noir sous l'herbe chez Jason : les rayons
+  sont coupés et le substitut est toute sa lumière). Test GPU sur la 1070 : un mur derrière des brins d'un pixel
+  0,70 -> 0,98 d'un mur dégagé avec `thin` 4, le bord d'un coin toujours 0,78 ; 0 redonne l'ancien résultat au bit
+  près. `linux-nvidia` met `1,1.5,4` ; il se change en direct (`VICTORY_LIVE`).
 - Le bloc matériel de l'overlay dit quel chemin la carte prend : mesh natif ou repli en compute, barycentriques natives
   ou émulées.
 

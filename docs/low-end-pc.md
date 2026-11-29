@@ -566,6 +566,12 @@ not in release builds); armed, a lock read per draw for the skip list and a file
   place do not meet late wait stage 2. `--override VICTORY_INPLACE=0` turns it off.
 - `linux-nvidia` sets `VICTORY_SKIP_WC_BACK=0` (was 1): skipping the write-combining copy-back made the world white a
   few seconds in; Run A with 0 kept drawing for 16 minutes.
+- `VICTORY_AMBIENT_AO` takes a third value, `thin` (XeGTAO's thin occluder compensation): an occluder's distance
+  along the view is stretched by `1 + thin` before the falloff, so grass blades in front of the ground no longer
+  hide its whole sky (the ground went black under the grass at Jason's house: rays are off and the stand-in is
+  all the light it has). GPU test on the 1070: a wall behind one-pixel blades 0.70 -> 0.98 of an open wall with
+  `thin` 4, a corner's edge still 0.78; 0 is the old result to the bit. `linux-nvidia` sets `1,1.5,4`; it switches
+  live (`VICTORY_LIVE`).
 - The overlay's hardware block says which path the card takes: mesh native or the compute fallback, barycentrics
   native or emulated.
 
