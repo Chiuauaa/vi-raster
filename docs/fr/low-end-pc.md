@@ -516,6 +516,13 @@ toutes les 2 s.
   sont coupés et le substitut est toute sa lumière). Test GPU sur la 1070 : un mur derrière des brins d'un pixel
   0,70 -> 0,98 d'un mur dégagé avec `thin` 4, le bord d'un coin toujours 0,78 ; 0 redonne l'ancien résultat au bit
   près. `linux-nvidia` met `1,1.5,4` ; il se change en direct (`VICTORY_LIVE`).
+- Les écritures des shaders dans la mémoire du titre en place sont déclarées aux vols de l'attente tardive
+  (`VICTORY_INPLACE_DECLARE`, actif ; `0` = comme avant) : une plage comme celle d'une relecture, si bien qu'une
+  étape du processeur qui lit ces octets attend le vol ; rien n'est photographié ni recopié. Avec cela
+  `VICTORY_INPLACE=2` (les tampons du titre en place aussi, les ~2 Go de copies de l'hôte de l'essai M) va avec
+  `VICTORY_LATE_WAIT=2` et n'est plus pris comme 1. Testé sur la 1070
+  (`in_place_writes_are_in_the_air_until_their_flight_lands`) ; pas mesuré en jeu, donc le profil reste à 1 :
+  essayer `--override VICTORY_INPLACE=2`.
 - Le bloc matériel de l'overlay dit quel chemin la carte prend : mesh natif ou repli en compute, barycentriques natives
   ou émulées.
 

@@ -572,6 +572,12 @@ not in release builds); armed, a lock read per draw for the skip list and a file
   all the light it has). GPU test on the 1070: a wall behind one-pixel blades 0.70 -> 0.98 of an open wall with
   `thin` 4, a corner's edge still 0.78; 0 is the old result to the bit. `linux-nvidia` sets `1,1.5,4`; it switches
   live (`VICTORY_LIVE`).
+- Shader writes to title memory in place are declared to late wait's flights (`VICTORY_INPLACE_DECLARE`, on;
+  `0` = as before): a range like a read-back's, so a CPU step that reads those bytes waits for the flight; nothing
+  is snapshotted or copied back. With it `VICTORY_INPLACE=2` (title buffers in place too, the ~2 GB of host copies
+  of run M) meets `VICTORY_LATE_WAIT=2` and is no longer taken as 1. Test on the 1070
+  (`in_place_writes_are_in_the_air_until_their_flight_lands`); not measured in the game, so the profile stays at 1:
+  try `--override VICTORY_INPLACE=2`.
 - The overlay's hardware block says which path the card takes: mesh native or the compute fallback, barycentrics
   native or emulated.
 

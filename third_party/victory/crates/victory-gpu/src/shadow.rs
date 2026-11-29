@@ -3633,6 +3633,13 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // With late wait the flight still says what it writes, so that
+            // CPU steps reading those bytes wait for it (it is what lets
+            // `VICTORY_INPLACE=2` meet late wait).
+            if crate::host::late() && crate::inplace::declare() {
+                let len = len.min(self.left(address));
+                list.defer_in_place_write(self, address as usize, len as usize);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);

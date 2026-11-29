@@ -2722,6 +2722,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Title memory in place that the list's shaders write
+    /// ([`HostList::defer_in_place_write`]): no host copy, nothing copied
+    /// back, but in the air until the list has run.
+    in_place_writes: Vec<(usize, usize)>,
 }
 
 impl Deferred {
@@ -2731,6 +2735,7 @@ impl Deferred {
             .iter()
             .map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row))
             .chain(self.texture_backs.iter().map(crate::texback::Back::range))
+            .chain(self.in_place_writes.iter().copied())
     }
 
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
@@ -7755,6 +7760,18 @@ impl HostList {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        }
+    }
+
+    /// Shaders of this list write title memory in place (`crate::inplace`):
+    /// with late wait the flight declares the range like a read-back's, so
+    /// a step on the CPU that reads it waits for the flight; nothing is
+    /// snapshotted, compared or copied back (`VICTORY_INPLACE_DECLARE`).
+    pub(crate) fn defer_in_place_write(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let mut deferred = self.deferred();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if deferred.gpu_written.insert(key) {
+            deferred.in_place_writes.push((address, address + len));
         }
     }
 

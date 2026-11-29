@@ -215,8 +215,9 @@ pub const LINUX_NVIDIA: &[(&str, &str)] = &[
 /// vkd3d-proton's `OpenExistingHeapFromAddress1` instead of host copies. `VICTORY_INPLACE=1`: windows of title memory
 /// outside buffers; `VICTORY_INPLACE_VIEWS=1`: also the page pool's views, through a view of ours (Wine only;
 /// victory-gpu `inplace/wine.rs`); `VICTORY_INPLACE_STITCH=1`: views over pages of several sections. Level 2 (title
-/// buffers too) does not meet the profile's `VICTORY_LATE_WAIT=2`, so the profile asks for 1. `--override
-/// VICTORY_INPLACE=0` turns it off (docs/low-end-pc.md).
+/// buffers too) now meets the profile's `VICTORY_LATE_WAIT=2` (shader writes in place are declared to the flights,
+/// `VICTORY_INPLACE_DECLARE`) but is not measured in the game yet: `--override VICTORY_INPLACE=2` tries it.
+/// `--override VICTORY_INPLACE=0` turns zero copy off (docs/low-end-pc.md).
 pub const LINUX_NVIDIA_ZERO_COPY: &[(&str, &str)] =
     &[("VICTORY_INPLACE", "1"), ("VICTORY_INPLACE_VIEWS", "1"), ("VICTORY_INPLACE_STITCH", "1")];
 

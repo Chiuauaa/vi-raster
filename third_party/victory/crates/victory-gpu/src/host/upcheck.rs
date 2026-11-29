@@ -1238,6 +1238,38 @@ mod tests {
         assert_eq!(title[S], 6, "title memory after the landing");
     }
 
+    /// Shader writes to title memory in place (`VICTORY_INPLACE=2`) are in
+    /// the air with the flight that makes them: a later CPU copy that reads
+    /// those bytes waits for it, one that reads others does not, and the
+    /// same range declared twice is one range.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn in_place_writes_are_in_the_air_until_their_flight_lands() {
+        let Some(host) = host() else {
+            return;
+        };
+        assert!(late(), "late wait is on (the relay)");
+        let (_title, start, shadow) = title_of(0x9600, true, LEN);
+        let producer = host.new_list().unwrap();
+        producer.defer_in_place_write(&shadow, start + 0x100, 64);
+        producer.defer_in_place_write(&shadow, start + 0x100, 64);
+        producer.close();
+        let (submitted, sent) = host.submit(&[&producer], &[], true).ahead.unwrap();
+        let declared: Vec<_> = sent.texture_back_ranges.clone();
+        drop(submitted);
+        assert_eq!(declared, [(start + 0x100, start + 0x140)], "declared once");
+        let mut taken = [0u8; 16];
+        let reads = host.new_list().unwrap();
+        reads.defer_copy(taken.as_mut_ptr(), (start + 0x120) as *const u8, 16);
+        assert_eq!(blocked_by(&declared, &[&reads], false), Some(WHY_READ), "a read of what it writes waits");
+        let apart = host.new_list().unwrap();
+        apart.defer_copy(taken.as_mut_ptr(), (start + 0x200) as *const u8, 16);
+        assert_eq!(blocked_by(&declared, &[&apart], false), None, "a read of other bytes does not");
+        settle_now(WHY_SYNC);
+        reads.close();
+        apart.close();
+    }
+
     /// Declared writes beside the title's own, in the same 64 KiB pieces and
     /// dword by dword, flights landing while later ones are in the air: in
     /// the end title memory and the card hold what each wrote last. (A byte

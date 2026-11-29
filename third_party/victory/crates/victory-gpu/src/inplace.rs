@@ -81,13 +81,15 @@ pub(crate) fn probe_level() -> u8 {
 ///
 /// What it assumes, for 2: nothing reads title memory that a submission
 /// not yet run writes through such a buffer. With every submission waited
-/// for (the default) that holds; with `VICTORY_LATE_WAIT` it does not,
-/// since the flights' rules know shader writes only by the ranges copies
-/// declare. So 2 does not meet late wait: with [`crate::host::late`] on, 2
-/// is taken as 1 (windows only) and a warning says so, unless
-/// `VICTORY_INPLACE_LATE_OK=1` asks for both anyway (an experiment: run L2,
-/// 2026-11-28, ran both and showed nothing wrong in 3 minutes, but a stale
-/// read there has no counter to show it).
+/// for (the default) that holds. With `VICTORY_LATE_WAIT` the flights'
+/// rules know shader writes by the ranges declared: shader writes to title
+/// memory in place are declared too ([`declare`], on unless
+/// `VICTORY_INPLACE_DECLARE=0`), as ranges a flight puts into title memory
+/// (`Deferred::in_place_writes`, beside the read-backs'), so a CPU step
+/// that reads them waits for the flight; nothing is copied back. With the
+/// declaration off, 2 does not meet late wait: it is taken as 1 (windows
+/// only) and a warning says so, unless `VICTORY_INPLACE_LATE_OK=1` asks for
+/// both anyway (run L2, 2026-11-28, ran both undeclared for 3 minutes).
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
@@ -99,17 +101,24 @@ pub(crate) fn level() -> u8 {
     *LEVEL.get_or_init(|| {
         let asked = std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         let both = std::env::var_os("VICTORY_INPLACE_LATE_OK").is_some_and(|v| v == "1");
-        let level = level_with_late(asked, crate::host::late(), both);
+        let level = level_with_late(asked, crate::host::late(), both || declare());
         if level != asked {
             tracing::warn!(
                 asked,
                 taken = level,
-                "VICTORY_INPLACE=2 does not meet late wait (VICTORY_LATE_WAIT): title buffers stay copies, \
+                "VICTORY_INPLACE=2 does not meet late wait (VICTORY_LATE_WAIT) with VICTORY_INPLACE_DECLARE=0: title buffers stay copies, \
                  windows stay in place; VICTORY_INPLACE_LATE_OK=1 asks for both"
             );
         }
         level
     })
+}
+
+/// Whether shaders' writes to title memory in place are declared to late
+/// wait's flights (`VICTORY_INPLACE_DECLARE`, on unless `0`).
+pub(crate) fn declare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_DECLARE").is_none_or(|v| v != "0"))
 }
 
 /// [`level`] from the asked level, whether late wait is on, and whether
