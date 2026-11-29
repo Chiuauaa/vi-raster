@@ -172,13 +172,8 @@ impl Shader {
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
-                    }
+                    let dxil = done.as_ref().ok().map(|t| t.host.dxil.as_slice());
+                    save_shader(std::path::Path::new(&dir), &format!("{}.{}", self.hash, self.stage), &self.container, dxil);
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -275,6 +270,77 @@ impl Shader {
                 }
             })
             .clone()
+    }
+}
+
+/// `VICTORY_SHADER_SAVE`: writes `<stem>.cdxil` (the shader as the title
+/// gave it) and, if it translated, `<stem>.dxil` into `dir`. A write that
+/// fails (a folder made read-only, a full disk) is logged once per kind of
+/// error and left: nothing waits or stops for it, the translation goes on.
+/// Returns how many files were written.
+fn save_shader(dir: &std::path::Path, stem: &str, container: &[u8], dxil: Option<&[u8]>) -> usize {
+    static SEEN: std::sync::Mutex<Vec<std::io::ErrorKind>> = std::sync::Mutex::new(Vec::new());
+    let failed = |e: std::io::Error, what: &std::path::Path| {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&e.kind()) {
+            seen.push(e.kind());
+            tracing::warn!(error = %e, path = %what.display(), "VICTORY_SHADER_SAVE: a shader not written (further ones of this kind not logged)");
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        failed(e, dir);
+        return 0;
+    }
+    let mut written = 0;
+    for (ext, bytes) in [("cdxil", Some(container)), ("dxil", dxil)] {
+        let Some(bytes) = bytes else { continue };
+        let path = dir.join(format!("{stem}.{ext}"));
+        match std::fs::write(&path, bytes) {
+            Ok(()) => written += 1,
+            Err(e) => failed(e, &path),
+        }
+    }
+    written
+}
+
+#[cfg(test)]
+mod save_shader_tests {
+    use super::save_shader;
+
+    /// Into a folder that takes them, both files; into a read-only one,
+    /// none, with no panic and no wait; then on as before.
+    #[test]
+    fn a_read_only_folder_fails_the_writes_and_nothing_else() {
+        let base = std::env::temp_dir().join(format!("victory-save-test-{}", std::process::id()));
+        let ok = base.join("ok");
+        assert_eq!(save_shader(&ok, "00ff.compute", b"container", Some(b"dxil")), 2);
+        assert_eq!(std::fs::read(ok.join("00ff.compute.dxil")).unwrap(), b"dxil");
+        assert_eq!(save_shader(&ok, "00fe.pixel", b"container", None), 1, "no translation: the container alone");
+        let ro = base.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro, perms.clone()).unwrap();
+        let started = std::time::Instant::now();
+        let n = save_shader(&ro, "00fd.compute", b"container", Some(b"dxil"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "a failed write must not wait");
+        // (Read-only folders still take files on hosts that ignore the flag:
+        // what matters is that nothing panics or waits either way.)
+        assert!(n <= 2);
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&ro, perms);
+        let _ = std::fs::remove_dir_all(&base);
+        // `VICTORY_SAVE_TEST_RO=<folder>`: one made read-only by the host
+        // system (under Wine, `chmod a-w` on Linux): the writes must fail,
+        // and only that.
+        if let Some(locked) = std::env::var_os("VICTORY_SAVE_TEST_RO") {
+            let locked = std::path::PathBuf::from(locked);
+            let started = std::time::Instant::now();
+            assert_eq!(save_shader(&locked, "00fc.compute", b"container", Some(b"dxil")), 0, "a locked folder takes nothing");
+            assert_eq!(save_shader(&locked, "00fb.compute", b"container", Some(b"dxil")), 0, "and goes on failing quietly");
+            assert!(started.elapsed() < std::time::Duration::from_secs(2), "a failed write must not wait");
+            assert!(!locked.join("00fc.compute.cdxil").exists());
+        }
     }
 }
 

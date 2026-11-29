@@ -405,6 +405,17 @@ mesurés (point c du plan d'optimisation) :
   change (GTX 1070 et WARP). Fait partie de la traduction (clé du cache).
 - memwatch montre les tampons du repli sur leur propre ligne.
 
+## Repli mesh : un seul tampon de sortie partagé (`VICTORY_MESH_SHARED=1`, 2026-11-28, désactivé par défaut, non mesuré)
+
+Les essais A et A-fit montraient environ 110 listes hôtes gardant chacune un tampon du repli (~18 Mo) de leur
+enregistrement à leur remise à zéro : ~2 Go de mémoire de carte, que `VICTORY_MESH_FIT` changeait à peine.
+Avec `VICTORY_MESH_SHARED=1`, chaque liste inscrit un tampon de sortie et un tampon d'arguments partagés. C'est sûr
+parce que l'hôte n'a qu'une file directe : les listes avec du travail du repli passent l'une après l'autre sur la
+carte ; chaque passe prend le tampon de l'état commun par une transition explicite, qui attend le travail d'avant,
+et chaque exécution écrit ce qu'elle lit. Une liste qui a besoin de plus fait un tampon partagé plus grand ; celles
+qui avaient l'ancien le gardent jusqu'à leur remise à zéro. Tests : la logique de partage et de durée de vie
+(`mesh_shared_tests`). Attendu : les ~2 Go du repli deviennent quelques dizaines de Mo. À mesurer.
+
 ## À mesurer d'abord (build diagnostics)
 
 1. Exceptions des instructions propres à la console : la ligne `a console CPU instruction this CPU lacks` et les

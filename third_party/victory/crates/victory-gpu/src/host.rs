@@ -1347,6 +1347,10 @@ pub(crate) struct HostList {
     /// Mesh fallback buffers replaced by larger ones in this recording
     /// (its earlier passes use them), given back with them at the reset.
     mesh_retired: Mutex<Vec<CardScratch>>,
+    /// With [`mesh_shared_on`]: the shared mesh fallback buffers this
+    /// recording baked into its commands ([`MESH_SHARED`]), held until the
+    /// reset so a larger one made later does not free them under it.
+    mesh_shared: Mutex<Vec<std::sync::Arc<CardScratch>>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -2118,6 +2122,10 @@ pub(crate) struct CardScratch {
 // SAFETY: a D3D12 resource, free-threaded; its holder uses it from one
 // thread at a time.
 unsafe impl Send for CardScratch {}
+// SAFETY: shared between lists only with `mesh_shared_on`, where nothing of
+// it changes after it is made (the resource is free-threaded; size and
+// flag are read only); the card's use of it is ordered by the one queue.
+unsafe impl Sync for CardScratch {}
 
 impl CardScratch {
     fn new(buffer: ID3D12Resource, size: u64) -> Self {
@@ -2162,6 +2170,52 @@ fn drops_listed() -> usize {
 /// last submission ran (its fence), and the next list to need one takes
 /// it. Their state between uses is the common one, as before.
 static MESH_SPARE: Mutex<Spare<CardScratch>> = Mutex::new(Spare::new());
+
+/// Whether every host list shares one mesh fallback output buffer and one
+/// argument buffer ([`MESH_SHARED`]) instead of holding its own from its
+/// recording to its reset (`VICTORY_MESH_SHARED=1`; off by default until
+/// measured).
+///
+/// Why it is safe: the host has a single direct queue (`Host::new`) and
+/// every list with mesh fallback work goes to it, so their executions run
+/// one after the other on the card. Each fallback pass takes the buffer
+/// from the common state with an explicit transition and leaves it there,
+/// and a transition waits for the work before it on the queue that used the
+/// resource, the earlier lists' included. Each execution writes what it
+/// reads (the compute pass before its draws), so a list run again, or after
+/// another, finds its own groups. Why: about 110 lists held a buffer each
+/// (~18 MB) between recording and reset, 2 GB of the card's memory on the
+/// GTX 1070 (runs A and A-fit, 2026-11-28), which pushed the rest to PC
+/// memory over PCIe.
+pub(crate) fn mesh_shared_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_SHARED").is_some_and(|v| v == "1"))
+}
+
+/// The shared mesh fallback buffers ([`mesh_shared_on`]): output, arguments.
+/// Replaced by a larger one when a list needs more; lists that baked the
+/// old one keep it alive until their reset (`HostList::mesh_shared`).
+static MESH_SHARED: [Mutex<Option<std::sync::Arc<CardScratch>>>; 2] = [Mutex::new(None), Mutex::new(None)];
+
+/// The shared buffer in `slot` if it holds `needed` bytes, else a new one of
+/// [`grown_size`] made by `make`, which becomes the shared one.
+pub(crate) fn shared_fit<T>(
+    slot: &Mutex<Option<std::sync::Arc<T>>>,
+    needed: u64,
+    size_of: impl Fn(&T) -> u64,
+    make: impl FnOnce(u64) -> Option<T>,
+) -> Option<std::sync::Arc<T>> {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = &*slot
+        && size_of(s) >= needed
+    {
+        return Some(std::sync::Arc::clone(s));
+    }
+    let prev = slot.as_ref().map_or(0, |s| size_of(s));
+    let made = std::sync::Arc::new(make(grown_size(prev, needed))?);
+    *slot = Some(std::sync::Arc::clone(&made));
+    Some(made)
+}
 
 /// The most bytes [`MESH_SPARE`] keeps (`VICTORY_MESH_SPARE_MB`, 512 by
 /// default; past it, given-back buffers are freed). `VICTORY_MESH_SPARE_MB=0`:
@@ -4682,6 +4736,7 @@ impl Host {
                 mesh_out: Mutex::default(),
                 mesh_plan: Mutex::default(),
                 mesh_retired: Mutex::default(),
+                mesh_shared: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -7856,13 +7911,37 @@ impl HostList {
     /// is reset: earlier passes of this recording use it). In the common
     /// state between passes.
     pub(crate) fn mesh_out(&self, size: u64) -> Option<ID3D12Resource> {
+        if mesh_shared_on() {
+            return self.mesh_shared_buffer(0, size, "shared mesh fallback output");
+        }
         self.mesh_buffer(&self.mesh_out, size, "mesh fallback output")
     }
 
     /// The buffer of the mesh fallback's indirect arguments, at least `size`
     /// bytes, as [`HostList::mesh_out`].
     pub(crate) fn mesh_plan(&self, size: u64) -> Option<ID3D12Resource> {
+        if mesh_shared_on() {
+            return self.mesh_shared_buffer(1, size, "shared mesh fallback arguments");
+        }
         self.mesh_buffer(&self.mesh_plan, size, "mesh fallback arguments")
+    }
+
+    /// [`HostList::mesh_out`] (`which` 0) and [`HostList::mesh_plan`] (1)
+    /// with [`mesh_shared_on`]: the shared buffer of at least `size` bytes,
+    /// held by this list until its reset.
+    fn mesh_shared_buffer(&self, which: usize, size: u64, what: &str) -> Option<ID3D12Resource> {
+        let needed = size.max(64 << 10);
+        let shared = shared_fit(&MESH_SHARED[which], needed, |s| s.size, |alloc| {
+            let buffer = host()?.uav_buffer(alloc)?;
+            name(&buffer, || format!("{what} {alloc:#x}"));
+            Some(CardScratch::new_mesh(buffer, alloc))
+        })?;
+        let buffer = shared.buffer.clone();
+        let mut held = self.mesh_shared.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.iter().any(|h| std::sync::Arc::ptr_eq(h, &shared)) {
+            held.push(shared);
+        }
+        Some(buffer)
     }
 
     /// [`HostList::mesh_out`] and [`HostList::mesh_plan`]: the list's
@@ -7902,6 +7981,9 @@ impl HostList {
     pub(crate) fn give_mesh_buffers(&self) {
         // (Retired ones are freed either way, as when the list kept them
         // until its reset.)
+        // The shared ones this recording held (freed here if no newer list
+        // or the shared slot holds them).
+        drop(std::mem::take(&mut *self.mesh_shared.lock().unwrap_or_else(|e| e.into_inner())));
         let mut done = std::mem::take(&mut *self.mesh_retired.lock().unwrap_or_else(|e| e.into_inner()));
         if mesh_spare_most().is_none() {
             return;
@@ -11998,6 +12080,51 @@ mod window_mode_tests {
 /// `needed`: doubled, or as needed, in 64 KiB steps.
 fn grown_size(prev: u64, needed: u64) -> u64 {
     prev.saturating_mul(2).max(needed).next_multiple_of(64 << 10)
+}
+
+#[cfg(test)]
+mod mesh_shared_tests {
+    use super::{grown_size, shared_fit};
+    use std::sync::{Arc, Mutex};
+
+    /// Lists that fit share one buffer; a larger need makes a new shared
+    /// one (grown as a list's own grows) while the lists that baked the old
+    /// one keep it alive, and it goes when the last of them lets go.
+    #[test]
+    fn lists_share_one_buffer_and_keep_the_old_one_when_it_grows() {
+        let slot: Mutex<Option<Arc<u64>>> = Mutex::new(None);
+        let mut made = Vec::new();
+        let mut take = |needed: u64, made: &mut Vec<u64>| {
+            shared_fit(&slot, needed, |s| *s, |alloc| {
+                made.push(alloc);
+                Some(alloc)
+            })
+            .unwrap()
+        };
+        let a = take(1 << 20, &mut made);
+        let b = take(512 << 10, &mut made);
+        assert!(Arc::ptr_eq(&a, &b), "a smaller need shares the buffer");
+        assert_eq!(made, [grown_size(0, 1 << 20)]);
+        let c = take(3 << 20, &mut made);
+        assert!(!Arc::ptr_eq(&a, &c), "a larger need makes a new one");
+        assert_eq!(*c, grown_size(*a, 3 << 20));
+        let weak = Arc::downgrade(&a);
+        drop((a, b));
+        assert!(weak.upgrade().is_none(), "the old one goes with the last list that baked it");
+        let d = take(1 << 20, &mut made);
+        assert!(Arc::ptr_eq(&c, &d), "later lists take the newer one");
+        assert_eq!(made.len(), 2);
+    }
+
+    /// A failed make leaves the shared buffer as it was.
+    #[test]
+    fn a_failed_make_keeps_the_shared_buffer() {
+        let slot: Mutex<Option<Arc<u64>>> = Mutex::new(None);
+        let a = shared_fit(&slot, 100, |s| *s, |n| Some(n)).unwrap();
+        assert!(shared_fit(&slot, u64::MAX / 4, |s| *s, |_| None).is_none());
+        let b = shared_fit(&slot, 10, |s| *s, |_| panic!("no make needed")).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+    }
 }
 
 #[cfg(test)]

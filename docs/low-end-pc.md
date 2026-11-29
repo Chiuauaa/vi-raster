@@ -460,6 +460,17 @@ optimisation plan):
   counting form, budget word 5) and logged in the frame report (`VICTORY_MESH_FIT: ... records a frame cut`). Off,
   the plan is the pass of before: no extra binding, write or read.
 
+## Mesh fallback: one shared output buffer (`VICTORY_MESH_SHARED=1`, 2026-11-28, off by default, not measured)
+
+Runs A and A-fit showed about 110 host lists holding a mesh fallback buffer each (~18 MB) from their
+recording to their reset: ~2 GB of the card's memory, and `VICTORY_MESH_FIT` (smaller buffers) barely changed it.
+With `VICTORY_MESH_SHARED=1` every list bakes one shared output buffer and one shared argument buffer instead.
+It is safe because the host has a single direct queue, so lists with fallback work run one after the other on
+the card; each pass takes the buffer from the common state with an explicit transition, which waits for earlier
+work on it, and each execution writes what it reads. A list that needs more makes a new, larger shared buffer;
+lists that baked the old one keep it alive until their reset. Tests: the sharing and lifetime logic
+(`mesh_shared_tests`). Expected: the fallback's ~2 GB becomes tens of MB. To measure in a run.
+
 ## Stability: `VICTORY_SHADER_LOOP_LIMIT` is ignored by release builds (found 2026-11-27, not fixed)
 
 The `linux-nvidia` and `linux-amd` profiles (and `docs/running-gta6.md`) set `VICTORY_SHADER_LOOP_LIMIT=256`, but

@@ -3066,6 +3066,107 @@ void main(uint3 group : SV_GroupID) {
         assert!(ran > 0, "no adapter");
     }
 
+    /// `VICTORY_MESH_SHARED` (`crate::host::mesh_shared_on`): host lists
+    /// that share the mesh fallback buffer run in order on the one queue, on
+    /// the software adapter and the card. Four lists, in two submissions
+    /// sent without a wait between: the first writes a pattern; the second
+    /// shares its buffer, finds the first's pattern there (copied out before
+    /// it writes) and writes its own; the third needs more and makes the
+    /// shared buffer grow while the first two still hold the old one; the
+    /// fourth shares the new one and finds the third's pattern. Each pass
+    /// takes the buffer from the common state with an explicit transition
+    /// and leaves it there, as the fallback's passes do. The old buffer goes
+    /// when the lists that baked it let go.
+    #[test]
+    fn lists_sharing_the_mesh_buffer_run_in_order() {
+        const CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), UAV(u0)"
+cbuffer C : register(b0) { uint value; };
+RWByteAddressBuffer out : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint i : SV_DispatchThreadID) { out.Store(i * 4, value + i); }
+"#;
+        // 64 groups of 64 threads: 4,096 dwords, 16 KiB.
+        const WORDS: usize = 64 * 64;
+        const BYTES: u64 = WORDS as u64 * 4;
+        let values = [0x1000_0000u32, 0x2000_0000, 0x3000_0000, 0x4000_0000];
+        let mut ran = 0;
+        for software in [true, false] {
+            let Some(gpu) = WarpHarness::on(software) else {
+                continue;
+            };
+            let pass = compile_cs(&gpu.device, CS).expect("the pattern pass must compile");
+            let slot: std::sync::Mutex<Option<std::sync::Arc<(ID3D12Resource, u64)>>> = std::sync::Mutex::new(None);
+            let take = |needed: u64| {
+                crate::host::shared_fit(&slot, needed, |s| s.1, |n| Some((gpu.default_uav(n), n))).unwrap()
+            };
+            let a = take(BYTES);
+            let a2 = take(BYTES / 2);
+            assert!(std::sync::Arc::ptr_eq(&a, &a2), "a list that fits shares the buffer");
+            let b = take(a.1 * 4);
+            assert!(!std::sync::Arc::ptr_eq(&a, &b) && b.1 >= a.1 * 4, "a larger need makes a new shared buffer");
+            let b2 = take(BYTES);
+            assert!(std::sync::Arc::ptr_eq(&b, &b2), "later lists take the newer one");
+            // (list's buffer, its value, whether it first copies out what it finds)
+            let plan: [(&std::sync::Arc<(ID3D12Resource, u64)>, u32, bool); 4] =
+                [(&a, values[0], false), (&a2, values[1], true), (&b, values[2], false), (&b2, values[3], true)];
+            let backs: Vec<_> = (0..4).map(|_| gpu.shared_buffer(BYTES)).collect();
+            let found: Vec<_> = (0..4).map(|_| gpu.shared_buffer(BYTES)).collect();
+            let mut lists = Vec::new();
+            // SAFETY: lists of ours on the harness's device, recorded and
+            // closed here; live buffers in the states named.
+            unsafe {
+                for (k, (shared, value, look)) in plan.iter().enumerate() {
+                    let alloc: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let l: ID3D12GraphicsCommandList =
+                        gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                    let buf = &shared.0;
+                    use crate::host::transition;
+                    if *look {
+                        l.ResourceBarrier(&[transition(buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        l.CopyBufferRegion(&found[k].0, 0, buf, 0, BYTES);
+                        l.ResourceBarrier(&[transition(buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    }
+                    l.ResourceBarrier(&[transition(buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    l.SetComputeRootSignature(&pass.root);
+                    l.SetPipelineState(&pass.pso);
+                    l.SetComputeRoot32BitConstant(0, *value, 0);
+                    l.SetComputeRootUnorderedAccessView(1, buf.GetGPUVirtualAddress());
+                    l.Dispatch(64, 1, 1);
+                    l.ResourceBarrier(&[transition(buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    l.CopyBufferRegion(&backs[k].0, 0, buf, 0, BYTES);
+                    l.ResourceBarrier(&[transition(buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    l.Close().unwrap();
+                    lists.push((alloc, l));
+                }
+                let cmd = |k: usize| -> Option<ID3D12CommandList> { Some(lists[k].1.cast().unwrap()) };
+                gpu.queue.ExecuteCommandLists(&[cmd(0), cmd(1)]);
+                gpu.queue.ExecuteCommandLists(&[cmd(2), cmd(3)]);
+                let done = gpu.submitted + 1;
+                gpu.queue.Signal(&gpu.fence, done).unwrap();
+                gpu.fence.SetEventOnCompletion(done, gpu.event).unwrap();
+                WaitForSingleObject(gpu.event, INFINITE);
+            }
+            let words = |p: *mut u8| -> Vec<u32> {
+                // SAFETY: mapped results, the lists having run.
+                (0..WORDS).map(|i| unsafe { p.cast::<u32>().add(i).read_volatile() }).collect()
+            };
+            let pattern = |v: u32| -> Vec<u32> { (0..WORDS as u32).map(|i| v + i).collect() };
+            for k in 0..4 {
+                assert_eq!(words(backs[k].1), pattern(values[k]), "software {software}: list {k} read back its own pattern");
+            }
+            assert_eq!(words(found[1].1), pattern(values[0]), "software {software}: the second list found the first's pattern");
+            assert_eq!(words(found[3].1), pattern(values[2]), "software {software}: the fourth list found the third's pattern");
+            let old = std::sync::Arc::downgrade(&a);
+            drop(lists);
+            drop((a, a2));
+            assert!(old.upgrade().is_none(), "the old shared buffer goes with the lists that baked it");
+            ran += 1;
+        }
+        assert!(ran > 0, "no adapter");
+    }
+
     /// An AMD card runs every group of an indirect dispatch of more than
     /// 65,535, each under its own number: the title's tile lists
     /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
