@@ -1189,6 +1189,55 @@ mod tests {
         }
     }
 
+    /// A root constant view of bytes a shader wrote earlier in the list is
+    /// copied on the card at its place (`VICTORY_PLACE_CONSTANTS`): it holds
+    /// what the shader wrote, nothing is filled on the CPU at submission, and
+    /// bytes no shader writes keep the CPU fill.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn root_constants_of_shader_writes_are_copied_on_the_card() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9500, true, LEN);
+        let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        const S: usize = 0x30010;
+        title[S..S + 208].fill(3);
+        let list = host.new_list().unwrap();
+        shadow.gpu_writes(&list, (start + S) as u64, 208);
+        write(host, &list, &shadow, S, &[6; 208]);
+        let (between, gpu) = list.constants_between(start + S, 208).expect("shaders write it");
+        assert_eq!(gpu % 256, 0, "a root constant view's address");
+        let again = list.place_constants(start + S, 208).expect("shaders write it");
+        assert_eq!(list.place_constants(start + S, 208), Some(again), "one copy per list and range");
+        assert!(list.constants_between(start + LEN + (1 << 20), 208).is_none(), "no host copy shaders write");
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &between,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&out, 0, &between, 0, 208);
+        }
+        assert!(
+            !list.deferred().copies.iter().any(|s| matches!(s, Step::Fill(..))),
+            "no fill on the CPU"
+        );
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        // SAFETY: the mapping; the copy into it has run.
+        let read = unsafe { std::slice::from_raw_parts(out_data, 208) };
+        assert!(read.iter().all(|&b| b == 6), "what the shader wrote: {:?}", &read[..8]);
+        assert_eq!(title[S], 6, "title memory after the landing");
+    }
+
     /// Declared writes beside the title's own, in the same 64 KiB pieces and
     /// dword by dword, flights landing while later ones are in the air: in
     /// the end title memory and the card hold what each wrote last. (A byte

@@ -43,6 +43,16 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
+/// Whether root constant views of shader-written bytes are copied on the card
+/// ([`HostList::place_constants`]; `VICTORY_PLACE_CONSTANTS=0` turns it off).
+pub(super) fn constants_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACE_CONSTANTS").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: root constant views copied on the card.
+pub(crate) static CONSTANTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
@@ -319,6 +329,56 @@ impl HostList {
             wait_for_all(host, &self.list);
         }
         Some(between)
+    }
+
+    /// For a root constant buffer view of `[src, src + len)` that the host
+    /// copy cannot show (its address there is not 256-byte aligned): the
+    /// card address of a buffer that holds what shaders wrote there, at this
+    /// place of the list, readable as constants. `None` where shaders do not
+    /// write it (the CPU fill at submission is right there) or
+    /// `VICTORY_PLACE_CONSTANTS=0`.
+    ///
+    /// Why: the fill read title memory on the CPU at submission, so with
+    /// flights in the air that write those bytes the submitting thread waited
+    /// for them to land: 150-180 ms a frame for one 208-byte root view,
+    /// 40-50 ms for a 400-byte one (run M, GTX 1070, late wait 2). Here the
+    /// card copies the bytes behind every write ahead of it in the queue, as
+    /// a draw reading an aligned root view of the host copy does; nothing is
+    /// read on the CPU. One per list and range until the list next writes
+    /// title memory, as the fill was.
+    pub(crate) fn place_constants(&self, src: usize, len: usize) -> Option<u64> {
+        if !on() || !constants_on() {
+            return None;
+        }
+        let key = (src, len);
+        if let Some(&gpu) = self.deferred().filled.get(&key) {
+            return Some(gpu);
+        }
+        let (_, gpu) = self.constants_between(src, len)?;
+        self.deferred().filled.insert(key, gpu);
+        Some(gpu)
+    }
+
+    /// [`HostList::place_constants`]' copy: the buffer, left readable as
+    /// constants, and its card address.
+    pub(super) fn constants_between(&self, src: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
+        let host = host()?;
+        let from = shaders_own(src, len)?;
+        let between = self.between(host, len as u64)?;
+        from.refresh(self, src as u64, len as u64);
+        // SAFETY: an open list; live buffers, ranges inside them.
+        let gpu = unsafe {
+            wait_for_all(host, &self.list);
+            self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+            self.list.ResourceBarrier(&[transition(
+                &between,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+            )]);
+            between.GetGPUVirtualAddress()
+        };
+        CONSTANTS.fetch_add(1, Ordering::Relaxed);
+        Some((between, gpu))
     }
 
     /// A buffer on the card for this recording alone.

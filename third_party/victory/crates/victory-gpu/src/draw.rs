@@ -1031,6 +1031,11 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         crate::book::root(gpu, len);
         return Some(gpu);
     }
+    // Bytes shaders write: copied on the card at this place, not read on the
+    // CPU at submission behind a wait for the flights that write them.
+    if let Some(gpu) = list.place_constants(address as usize, len as usize) {
+        return Some(gpu);
+    }
     list.fill_scratch(address as *const u8, len)
 }
 

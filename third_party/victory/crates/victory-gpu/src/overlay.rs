@@ -223,6 +223,23 @@ impl Drop for Gpu3d {
     }
 }
 
+/// The paths taken for this card, read off the host's feature checks: mesh
+/// shaders native or through the compute fallback, barycentrics native or
+/// emulated. Testers' screenshots then say which code drew the frame.
+fn gpu_path() -> String {
+    let Some(host) = crate::host::made_host() else {
+        return "mesh ?  \u{b7}  barycentrics ?".into();
+    };
+    let native = host.mesh_shaders();
+    let mesh = match (native, crate::pipeline::mesh_fallback::enabled(native)) {
+        (true, false) => "mesh native",
+        (_, true) => "mesh fallback (compute)",
+        (false, false) => "mesh off (dropped)",
+    };
+    let bary = if victory_shader::emit::host_emulates_barycentrics() { "barycentrics emulated" } else { "barycentrics native" };
+    format!("{mesh}  \u{b7}  {bary}")
+}
+
 fn cpu_name() -> String {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     let key = wide(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
@@ -532,6 +549,7 @@ pub(crate) fn render(stats: &Stats, frame_h: usize) -> Option<Bitmap> {
         short_cpu(&stats.cpu_name),
         short_gpu(&stats.gpu_name),
         format!("{:.0} GB RAM  \u{b7}  build {}", stats.ram.2.round(), option_env!("VICTORY_BUILD").unwrap_or("?")),
+        gpu_path(),
     ];
     let fps_text = format!("{:.0}", stats.fps);
     let ms_text = format!("{:.1} ms", stats.ms);
